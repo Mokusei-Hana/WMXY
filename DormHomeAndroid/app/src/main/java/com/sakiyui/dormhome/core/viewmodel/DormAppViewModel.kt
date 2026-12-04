@@ -30,6 +30,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 
 enum class AppTab(val title: String) {
@@ -86,6 +88,7 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
     val ui: StateFlow<AppUiState> = _ui.asStateFlow()
 
     private var isSessionReady = false
+    private val sessionMutex = Mutex()
     private var relockJob: Job? = null
     private var toastJob: Job? = null
 
@@ -148,8 +151,9 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
             try {
                 val successMessage: String
                 if (store.current.isLoggedIn) {
-                    prepareSession()
-                    client.openDoor(device)
+                    withSessionRetry {
+                        client.openDoor(device)
+                    }
                     successMessage = "开锁成功"
                 } else {
                     delay(900)
@@ -250,8 +254,9 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             try {
                 if (store.current.isLoggedIn) {
-                    prepareSession()
-                    val list = client.fetchDevicesAfterLogin()
+                    val list = withSessionRetry {
+                        client.fetchDevicesAfterLogin()
+                    }
                     store.updateDevices(list)
                     if (selectedDevice() == null) {
                         _ui.update { it.copy(selectedDeviceId = list.firstOrNull()?.deviceId) }
@@ -402,10 +407,15 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
 
     private fun applyLogin(result: WMXYLoginResult, password: String?) {
         store.applyLogin(result)
-        if (store.current.rememberCredentials && !password.isNullOrEmpty()) {
+        if (!store.current.rememberCredentials) {
+            store.vault.clear()
+        } else if (!password.isNullOrEmpty()) {
             store.vault.save(result.phone, password)
         } else {
-            store.vault.clear()
+            val existing = store.vault.load()
+            if (existing != null && existing.phone != result.phone) {
+                store.vault.clear()
+            }
         }
         isSessionReady = true
         stopRelockCountdown()
@@ -483,26 +493,84 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
         store.deleteHistory(id)
     }
 
-    private suspend fun prepareSession() {
-        if (!store.current.isLoggedIn || isSessionReady) return
-        val cached = store.current.sessionId
-        if (!cached.isNullOrEmpty()) {
-            try {
-                val result = client.resume(cached, store.current.phone ?: "")
-                isSessionReady = true
-                store.applyLogin(result)
-                scheduleUtilitiesRefresh()
-                return
-            } catch (_: Throwable) {
-                isSessionReady = false
+    fun onForeground() {
+        if (!store.current.isLoggedIn) return
+        if (!isSessionReady || client.isH5SessionStale(10 * 60 * 1000L)) {
+            viewModelScope.launch {
+                runCatching { prepareSession() }
             }
         }
-        val creds = if (store.current.rememberCredentials) store.vault.load() else null
-        if (creds == null) throw WMXYError.InvalidSession
-        val result = client.loginPassword(creds.phone, creds.password, store.current.deviceId)
-        isSessionReady = true
-        store.applyLogin(result)
-        scheduleUtilitiesRefresh()
+    }
+
+    private suspend fun <T> withSessionRetry(operation: suspend () -> T): T {
+        prepareSession()
+        return try {
+            operation()
+        } catch (e: WMXYError.InvalidSession) {
+            isSessionReady = false
+            prepareSession(forceRefresh = true)
+            operation()
+        } catch (e: WMXYError.MissingParams) {
+            isSessionReady = false
+            prepareSession(forceRefresh = true)
+            operation()
+        }
+    }
+
+    private suspend fun prepareSession(forceRefresh: Boolean = false) {
+        if (!store.current.isLoggedIn) return
+        sessionMutex.withLock {
+            if (!forceRefresh && isSessionReady && !client.isH5SessionStale()) return
+            val cached = store.current.sessionId
+            if (!cached.isNullOrEmpty()) {
+                try {
+                    val result = client.resume(cached, store.current.phone ?: "")
+                    isSessionReady = true
+                    store.applyLogin(result)
+                    scheduleUtilitiesRefresh()
+                    return
+                } catch (e: WMXYError.Network) {
+                    throw e
+                } catch (_: Throwable) {
+                    isSessionReady = false
+                }
+            }
+            val savedToken = store.vault.loadToken()
+            val currentPhone = store.current.phone
+            if (savedToken != null &&
+                savedToken.token.isNotEmpty() &&
+                savedToken.userId.isNotEmpty() &&
+                (currentPhone.isNullOrEmpty() || savedToken.phone == currentPhone)
+            ) {
+                try {
+                    val result = client.loginWithToken(
+                        savedToken.phone,
+                        savedToken.userId,
+                        savedToken.token,
+                        store.current.deviceId
+                    )
+                    isSessionReady = true
+                    store.applyLogin(result)
+                    scheduleUtilitiesRefresh()
+                    return
+                } catch (e: WMXYError.Network) {
+                    throw e
+                } catch (_: Throwable) {
+                    isSessionReady = false
+                }
+            }
+            val creds = if (store.current.rememberCredentials) store.vault.load() else null
+            val currentPhone = store.current.phone
+            if (creds == null || creds.password.isEmpty() ||
+                (!currentPhone.isNullOrEmpty() && creds.phone != currentPhone)
+            ) {
+                throw WMXYError.InvalidSession
+            }
+            val result = client.loginPassword(creds.phone, creds.password, store.current.deviceId)
+            isSessionReady = true
+            store.applyLogin(result)
+            scheduleUtilitiesRefresh()
+        }
     }
 
     private fun isValidPhone(phone: String): Boolean =

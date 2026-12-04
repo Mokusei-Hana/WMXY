@@ -119,7 +119,9 @@ data class WMXYLoginResult(
     val userName: String?,
     val phone: String,
     val devices: List<DoorDevice>,
-    val loginTimestampMillis: Long = System.currentTimeMillis()
+    val loginTimestampMillis: Long = System.currentTimeMillis(),
+    val loginToken: String? = null,
+    val userId: String? = null
 )
 
 // MARK: - JsonObject 兼容读取辅助

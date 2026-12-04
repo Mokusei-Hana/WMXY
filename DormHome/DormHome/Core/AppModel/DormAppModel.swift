@@ -77,6 +77,7 @@ final class DormAppModel: ObservableObject {
     @Published var utilityConfig: SWAEConfig?
 
     private var isSessionReady = false
+    private var sessionPrepareTask: Task<Void, Error>?
     private var relockTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private var operationStartedAt: Date?
@@ -171,8 +172,9 @@ final class DormAppModel: ObservableObject {
             do {
                 let successMessage: String
                 if store.isLoggedIn {
-                    try await prepareSession()
-                    _ = try await client.openDoor(device)
+                    _ = try await withSessionRetry {
+                        try await client.openDoor(device)
+                    }
                     successMessage = "开锁成功"
                 } else {
                     try await Task.sleep(nanoseconds: 900_000_000)
@@ -284,8 +286,9 @@ final class DormAppModel: ObservableObject {
             defer { isRefreshing = false }
             if store.isLoggedIn {
                 do {
-                    try await prepareSession()
-                    let list = try await client.fetchDevicesAfterLogin()
+                    let list = try await withSessionRetry {
+                        try await client.fetchDevicesAfterLogin()
+                    }
                     store.updateDevices(list)
                     if selectedDevice == nil {
                         selectedDeviceID = list.first?.deviceId
@@ -486,11 +489,11 @@ final class DormAppModel: ObservableObject {
 
     private func applyLogin(_ result: WMXYLoginResult, password: String?) {
         store.applyLogin(result)
-        if store.rememberCredentials, let password, !password.isEmpty {
-            CredentialVault.save(phone: result.phone, password: password)
-        } else if !store.rememberCredentials {
+        if !store.rememberCredentials {
             CredentialVault.clear()
-        } else {
+        } else if let password, !password.isEmpty {
+            CredentialVault.save(phone: result.phone, password: password)
+        } else if let existing = CredentialVault.load(), existing.phone != result.phone {
             CredentialVault.clear()
         }
         isSessionReady = true
@@ -538,33 +541,114 @@ final class DormAppModel: ObservableObject {
         showLogin = true
     }
 
-    private func prepareSession() async throws {
+    func handleSceneDidBecomeActive() {
         guard store.isLoggedIn else { return }
-        if isSessionReady { return }
+        guard !isSessionReady || client.isH5SessionStale(threshold: 10 * 60) else { return }
+        Task { @MainActor [weak self] in
+            try? await self?.prepareSession()
+        }
+    }
 
-        if let cached = store.sessionId, !cached.isEmpty {
-            do {
-                let result = try await client.resume(sessionId: cached, phone: store.phone ?? "")
-                isSessionReady = true
-                store.applyLogin(result)
-                scheduleUtilitiesRefresh()
+    func saveAutoReloginPassword(_ password: String) {
+        let trimmed = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            showToast("请输入有效密码", style: .error)
+            return
+        }
+        if store.saveAutoReloginPassword(trimmed) {
+            Haptics.notify(.success)
+            showToast("已保存密码，后续过期将自动续登", style: .success)
+        } else {
+            showToast("保存失败，请先确认已登录账号", style: .error)
+        }
+    }
+
+    private func withSessionRetry<T>(_ operation: () async throws -> T) async throws -> T {
+        try await prepareSession()
+        do {
+            return try await operation()
+        } catch WMXYError.invalidSession, WMXYError.missingParams {
+            isSessionReady = false
+            try await prepareSession(forceRefresh: true)
+            return try await operation()
+        }
+    }
+
+    private func prepareSession(forceRefresh: Bool = false) async throws {
+        guard store.isLoggedIn else { return }
+        if !forceRefresh, isSessionReady, !client.isH5SessionStale() {
+            return
+        }
+        if let running = sessionPrepareTask {
+            try await running.value
+            if !forceRefresh, isSessionReady, !client.isH5SessionStale() {
                 return
-            } catch {
-                isSessionReady = false
             }
         }
 
-        guard store.rememberCredentials, let credentials = CredentialVault.load() else {
-            throw WMXYError.invalidSession
+        let task = Task<Void, Error> { @MainActor [weak self] in
+            guard let self else { return }
+            if let cached = self.store.sessionId, !cached.isEmpty {
+                do {
+                    let result = try await self.client.resume(sessionId: cached, phone: self.store.phone ?? "")
+                    self.isSessionReady = true
+                    self.store.applyLogin(result)
+                    self.scheduleUtilitiesRefresh()
+                    return
+                } catch let error as WMXYError {
+                    if case .network = error {
+                        throw error
+                    }
+                    self.isSessionReady = false
+                } catch {
+                    self.isSessionReady = false
+                }
+            }
+
+            if let savedToken = CredentialVault.loadToken(),
+               !savedToken.token.isEmpty,
+               !savedToken.userId.isEmpty,
+               self.store.phone == nil || self.store.phone == savedToken.phone {
+                do {
+                    let result = try await self.client.loginWithToken(
+                        phone: savedToken.phone,
+                        userId: savedToken.userId,
+                        token: savedToken.token,
+                        deviceId: self.store.deviceId
+                    )
+                    self.isSessionReady = true
+                    self.store.applyLogin(result)
+                    self.scheduleUtilitiesRefresh()
+                    return
+                } catch let error as WMXYError {
+                    if case .network = error {
+                        throw error
+                    }
+                    self.isSessionReady = false
+                } catch {
+                    self.isSessionReady = false
+                }
+            }
+
+            guard self.store.rememberCredentials,
+                  let credentials = CredentialVault.load(),
+                  !credentials.password.isEmpty,
+                  self.store.phone == nil || self.store.phone == credentials.phone else {
+                throw WMXYError.invalidSession
+            }
+            let result = try await self.client.loginPassword(
+                phone: credentials.phone,
+                password: credentials.password,
+                deviceId: self.store.deviceId
+            )
+            self.isSessionReady = true
+            self.store.applyLogin(result)
+            self.scheduleUtilitiesRefresh()
         }
-        let result = try await client.loginPassword(
-            phone: credentials.phone,
-            password: credentials.password,
-            deviceId: store.deviceId
-        )
-        isSessionReady = true
-        store.applyLogin(result)
-        scheduleUtilitiesRefresh()
+
+        sessionPrepareTask = task
+        defer { sessionPrepareTask = nil }
+        try await task.value
     }
 
     // MARK: 辅助

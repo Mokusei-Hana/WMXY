@@ -24,9 +24,17 @@ class CredentialVault(context: Context) {
         val password: String
     )
 
+    @Serializable
+    data class SessionToken(
+        val phone: String,
+        val userId: String,
+        val token: String
+    )
+
     companion object {
         private const val PREFS_NAME = "dormhome.vault.v1"
         private const val KEY_BLOB = "credentials_blob"
+        private const val KEY_TOKEN_BLOB = "token_blob"
         private const val KEY_ALIAS = "com.sakiyui.dormhome.vault.aes"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     }
@@ -35,8 +43,35 @@ class CredentialVault(context: Context) {
     private val json = Json { ignoreUnknownKeys = true }
 
     fun save(phone: String, password: String) {
+        saveEncrypted(KEY_BLOB, json.encodeToString(Credentials(phone, password)))
+    }
+
+    fun load(): Credentials? {
+        val plain = loadDecrypted(KEY_BLOB) ?: return null
+        return runCatching { json.decodeFromString<Credentials>(plain) }.getOrNull()
+    }
+
+    fun clear() {
+        prefs.edit().remove(KEY_BLOB).apply()
+    }
+
+    fun saveToken(phone: String, userId: String, token: String) {
+        if (phone.isEmpty() || userId.isEmpty() || token.isEmpty()) return
+        saveEncrypted(KEY_TOKEN_BLOB, json.encodeToString(SessionToken(phone, userId, token)))
+    }
+
+    fun loadToken(): SessionToken? {
+        val plain = loadDecrypted(KEY_TOKEN_BLOB) ?: return null
+        return runCatching { json.decodeFromString<SessionToken>(plain) }.getOrNull()
+    }
+
+    fun clearToken() {
+        prefs.edit().remove(KEY_TOKEN_BLOB).apply()
+    }
+
+    private fun saveEncrypted(prefKey: String, plaintext: String) {
         runCatching {
-            val plain = json.encodeToString(Credentials(phone, password)).toByteArray(Charsets.UTF_8)
+            val plain = plaintext.toByteArray(Charsets.UTF_8)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
             val iv = cipher.iv
@@ -46,13 +81,13 @@ class CredentialVault(context: Context) {
             System.arraycopy(iv, 0, combined, 1, iv.size)
             System.arraycopy(encrypted, 0, combined, 1 + iv.size, encrypted.size)
             val encoded = Base64.getEncoder().encodeToString(combined)
-            prefs.edit().putString(KEY_BLOB, encoded).apply()
+            prefs.edit().putString(prefKey, encoded).apply()
         }
     }
 
-    fun load(): Credentials? {
+    private fun loadDecrypted(prefKey: String): String? {
         return runCatching {
-            val encoded = prefs.getString(KEY_BLOB, null) ?: return null
+            val encoded = prefs.getString(prefKey, null) ?: return null
             val combined = Base64.getDecoder().decode(encoded)
             if (combined.size < 2) return null
             val ivLen = combined[0].toInt() and 0xFF
@@ -62,13 +97,8 @@ class CredentialVault(context: Context) {
 
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(128, iv))
-            val plain = cipher.doFinal(encrypted)
-            json.decodeFromString<Credentials>(String(plain, Charsets.UTF_8))
+            String(cipher.doFinal(encrypted), Charsets.UTF_8)
         }.getOrNull()
-    }
-
-    fun clear() {
-        prefs.edit().remove(KEY_BLOB).apply()
     }
 
     private fun getOrCreateSecretKey(): SecretKey {

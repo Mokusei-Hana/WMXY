@@ -13,6 +13,8 @@ struct SettingsView: View {
 
     @State private var showSignOutConfirm = false
     @State private var showClearHistoryConfirm = false
+    @State private var showSavePasswordAlert = false
+    @State private var reloginPassword = ""
 
     private var version: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
@@ -58,6 +60,21 @@ struct SettingsView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("此操作不可撤销。")
+        }
+        .alert("保存登录密码", isPresented: $showSavePasswordAlert) {
+            SecureField("完美校园登录密码", text: $reloginPassword)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("保存") {
+                let value = reloginPassword
+                reloginPassword = ""
+                model.saveAutoReloginPassword(value)
+            }
+            Button("取消", role: .cancel) {
+                reloginPassword = ""
+            }
+        } message: {
+            Text("当前设备已通过验证，保存密码后会在会话过期时自动无感续登。")
         }
     }
 
@@ -343,13 +360,26 @@ struct SettingsView: View {
 
     // MARK: - 隐私与数据
 
+    private var rememberSubtitle: String {
+        guard store.isLoggedIn else { return "免去每次重新输入密码" }
+        if !store.rememberCredentials {
+            return store.hasSavedAutoLoginToken ? "已开启官方令牌自动续登（未保存密码）" : "已关闭自动续登"
+        }
+        if store.hasSavedPassword {
+            return "已保存密码，过期自动无感续登"
+        }
+        return store.hasSavedAutoLoginToken
+            ? "已开启官方令牌自动续登，可补充密码作兜底"
+            : "短信登录未保存密码，过期需手动重登"
+    }
+
     private var dataCard: some View {
         SettingsCard(title: "账号与数据") {
             SettingsRow(
                 icon: "key.fill",
                 tint: AppTheme.campusPurple,
                 title: "记住登录状态",
-                subtitle: "免去每次重新输入密码"
+                subtitle: rememberSubtitle
             ) {
                 Toggle("", isOn: Binding(
                     get: { store.rememberCredentials },
@@ -360,6 +390,35 @@ struct SettingsView: View {
                 ))
                 .labelsHidden()
                 .tint(AppTheme.campusPurple)
+            }
+
+            if store.isLoggedIn && store.rememberCredentials && !store.hasSavedPassword {
+                rowDivider
+
+                Button {
+                    reloginPassword = ""
+                    showSavePasswordAlert = true
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            Circle().fill(AppTheme.actionBlue.opacity(0.12))
+                            Image(systemName: "lock.rotation")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(AppTheme.actionBlue)
+                        }
+                        .frame(width: 32, height: 32)
+
+                        Text("保存密码以启用自动续登")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(AppTheme.actionBlue)
+
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
 
             rowDivider

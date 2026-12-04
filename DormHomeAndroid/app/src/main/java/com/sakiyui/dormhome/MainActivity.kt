@@ -18,4 +18,9 @@ class MainActivity : ComponentActivity() {
             DormHomeRoot(viewModel = viewModel)
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.onForeground()
+    }
 }

@@ -32,6 +32,7 @@ final class WMXYClient {
     private(set) var sessionId: String?
     private(set) var appKey: String?
     private(set) var outid: String?
+    private(set) var lastH5ActivityAt: Date?
     private var finalURL: URL?
     private var rsaPrivateKey: SecKey?
 
@@ -52,9 +53,15 @@ final class WMXYClient {
         sessionId = nil
         appKey = nil
         outid = nil
+        lastH5ActivityAt = nil
         finalURL = nil
         rsaPrivateKey = nil
         clearCookies()
+    }
+
+    func isH5SessionStale(threshold: TimeInterval = 15 * 60) -> Bool {
+        guard let lastH5ActivityAt else { return true }
+        return Date().timeIntervalSince(lastH5ActivityAt) >= threshold
     }
 
     // MARK: - 登录
@@ -81,7 +88,8 @@ final class WMXYClient {
         ]
         let response = try await postSigned(path: "loginnew.action", args: args)
         try validateLogin(response)
-        return try await completeLogin(phone: phone)
+        let auth = extractAuthToken(from: response)
+        return try await completeLogin(phone: phone, loginToken: auth.token, userId: auth.userId)
     }
 
     func sendSMSCode(phone: String, deviceId: String) async throws {
@@ -120,7 +128,38 @@ final class WMXYClient {
         ]
         let response = try await postSigned(path: "registerUsersByTelAndLoginNew.action", args: args)
         try validateLogin(response)
-        return try await completeLogin(phone: phone)
+        let auth = extractAuthToken(from: response)
+        return try await completeLogin(phone: phone, loginToken: auth.token, userId: auth.userId)
+    }
+
+    /// 官方 type = "3" 令牌自动登录（无需密码与短信验证码，并支持服务端滑动刷新 token）。
+    func loginWithToken(phone: String, userId: String, token: String, deviceId: String) async throws -> WMXYLoginResult {
+        try await exchangeSecret()
+
+        let args: [String: Any] = [
+            "appCode": "M002",
+            "deviceId": deviceId,
+            "netWork": "wifi",
+            "qudao": "guanwang",
+            "requestMethod": "cam_iface46/loginnew.action",
+            "shebeixinghao": "2206122SC",
+            "systemType": "android",
+            "telephoneInfo": "12",
+            "telephoneModel": "2206122SC",
+            "token": token,
+            "type": "3",
+            "userId": userId,
+            "userName": phone,
+            "wanxiaoVersion": appVersion
+        ]
+        let response = try await postSigned(path: "loginnew.action", args: args)
+        try validateLogin(response)
+        let auth = extractAuthToken(from: response)
+        return try await completeLogin(
+            phone: phone,
+            loginToken: auth.token ?? token,
+            userId: auth.userId ?? userId
+        )
     }
 
     /// 复用缓存 session，只走 ③ 授权 → ④ loginCheck → ⑤ postAuth → ⑥ pageList。
@@ -130,7 +169,11 @@ final class WMXYClient {
         return try await completeLogin(phone: phone)
     }
 
-    private func completeLogin(phone: String) async throws -> WMXYLoginResult {
+    private func completeLogin(
+        phone: String,
+        loginToken: String? = nil,
+        userId: String? = nil
+    ) async throws -> WMXYLoginResult {
         guard let sessionId else { throw WMXYError.invalidSession }
         try await openH5Session()
         let check = try await loginCheck()
@@ -142,8 +185,29 @@ final class WMXYClient {
             userName: check.name,
             phone: phone,
             devices: devices,
-            loginDate: Date()
+            loginDate: Date(),
+            loginToken: loginToken,
+            userId: userId
         )
+    }
+
+    private func extractAuthToken(from response: [String: Any]) -> (token: String?, userId: String?) {
+        guard let key = appKey, !key.isEmpty else { return (nil, nil) }
+        var userDict: [String: Any]?
+        if let rawData = response["data"] ?? response["data_"] {
+            if let dict = rawData as? [String: Any] {
+                userDict = dict
+            } else if let text = rawData as? String, !text.isEmpty {
+                let decrypted = WMXYCrypto.des3DecryptBase64(text, key: key) ?? text
+                if let obj = try? jsonObject(Data(decrypted.utf8)) {
+                    userDict = obj.dictionaryValue("data") ?? obj
+                }
+            }
+        }
+        guard let userDict else { return (nil, nil) }
+        let token = userDict.stringValue("token")
+        let userId = userDict.stringValue("id") ?? userDict.stringValue("userId")
+        return (token?.isEmpty == false ? token : nil, userId?.isEmpty == false ? userId : nil)
     }
 
     private func validateLogin(_ response: [String: Any]) throws {
@@ -311,6 +375,7 @@ final class WMXYClient {
             throw WMXYError.invalidResponse("未取得 outid")
         }
         outid = resolved
+        lastH5ActivityAt = Date()
         return (resolved, payload.stringValue("name"))
     }
 
@@ -329,6 +394,7 @@ final class WMXYClient {
     private func postAuth() async throws {
         guard let outid else { throw WMXYError.invalidSession }
         _ = try await invoke(method: "postAuth", requestData: ["userId": outid])
+        lastH5ActivityAt = Date()
     }
 
     private func fetchDevices() async throws -> [DoorDevice] {
@@ -344,6 +410,10 @@ final class WMXYClient {
         ) else {
             throw WMXYError.invalidSession
         }
+        if let message = extractMessage(from: response), isSessionExpiredMessage(message) {
+            throw WMXYError.invalidSession
+        }
+        lastH5ActivityAt = Date()
         let data = response.dictionaryValue("data") ?? [:]
         let list = data.arrayValue("list") ?? response.arrayValue("list") ?? []
         return list.compactMap(DoorDevice.parse)
@@ -358,11 +428,15 @@ final class WMXYClient {
             "mode": mode
         ]
         guard let response = try await invoke(method: "remotelyOpen", requestData: requestData) else {
-            throw WMXYError.server("开门指令未收到服务回执，请确认门锁在线")
+            throw WMXYError.invalidSession
         }
         let message = extractMessage(from: response) ?? "开门指令已下发"
         if message.contains("成功") || response.stringValue("code") == "0" {
+            lastH5ActivityAt = Date()
             return message
+        }
+        if isSessionExpiredMessage(message) {
+            throw WMXYError.invalidSession
         }
         throw WMXYError.server(message)
     }
@@ -446,6 +520,13 @@ final class WMXYClient {
             throw WMXYError.invalidResponse("JSON 解析失败")
         }
         return dictionary
+    }
+
+    private func isSessionExpiredMessage(_ text: String?) -> Bool {
+        guard let text, !text.isEmpty else { return false }
+        let lower = text.lowercased()
+        let keywords = ["未登录", "登录失效", "登录过期", "登录已过期", "重新登录", "session", "token"]
+        return keywords.contains { lower.contains($0) }
     }
 
     private func extractMessage(from response: [String: Any]) -> String? {

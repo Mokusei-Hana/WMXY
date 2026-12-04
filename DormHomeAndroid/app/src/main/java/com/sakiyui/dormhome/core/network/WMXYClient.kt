@@ -75,6 +75,8 @@ class WMXYClient {
         private set
     @Volatile var outid: String? = null
         private set
+    @Volatile var lastH5ActivityAtMillis: Long? = null
+        private set
     @Volatile private var finalUrl: HttpUrl? = null
     @Volatile private var rsaPrivateKey: PrivateKey? = null
 
@@ -82,9 +84,15 @@ class WMXYClient {
         sessionId = null
         appKey = null
         outid = null
+        lastH5ActivityAtMillis = null
         finalUrl = null
         rsaPrivateKey = null
         cookieJar.clear()
+    }
+
+    fun isH5SessionStale(thresholdMillis: Long = 15 * 60 * 1000L): Boolean {
+        val last = lastH5ActivityAtMillis ?: return true
+        return System.currentTimeMillis() - last >= thresholdMillis
     }
 
     // MARK: - 登录
@@ -119,7 +127,8 @@ class WMXYClient {
             }
             val response = postSigned("loginnew.action", args)
             validateLogin(response)
-            completeLogin(phone)
+            val (token, userId) = extractAuthToken(response)
+            completeLogin(phone, token, userId)
         }
 
     suspend fun sendSMSCode(phone: String, deviceId: String) = withContext(Dispatchers.IO) {
@@ -159,8 +168,39 @@ class WMXYClient {
             }
             val response = postSigned("registerUsersByTelAndLoginNew.action", args)
             validateLogin(response)
-            completeLogin(phone)
+            val (token, userId) = extractAuthToken(response)
+            completeLogin(phone, token, userId)
         }
+
+    /** 官方 type = "3" 令牌自动登录（无需密码与短信验证码，并支持服务端滑动刷新 token）。 */
+    suspend fun loginWithToken(
+        phone: String,
+        userId: String,
+        token: String,
+        deviceId: String
+    ): WMXYLoginResult = withContext(Dispatchers.IO) {
+        exchangeSecret()
+        val args = buildJsonObject {
+            put("appCode", "M002")
+            put("deviceId", deviceId)
+            put("netWork", "wifi")
+            put("qudao", "guanwang")
+            put("requestMethod", "cam_iface46/loginnew.action")
+            put("shebeixinghao", "2206122SC")
+            put("systemType", "android")
+            put("telephoneInfo", "12")
+            put("telephoneModel", "2206122SC")
+            put("token", token)
+            put("type", "3")
+            put("userId", userId)
+            put("userName", phone)
+            put("wanxiaoVersion", APP_VERSION)
+        }
+        val response = postSigned("loginnew.action", args)
+        validateLogin(response)
+        val (refreshedToken, refreshedUserId) = extractAuthToken(response)
+        completeLogin(phone, refreshedToken ?: token, refreshedUserId ?: userId)
+    }
 
     suspend fun resume(sessionId: String, phone: String): WMXYLoginResult =
         withContext(Dispatchers.IO) {
@@ -169,7 +209,11 @@ class WMXYClient {
             completeLogin(phone)
         }
 
-    private fun completeLogin(phone: String): WMXYLoginResult {
+    private fun completeLogin(
+        phone: String,
+        loginToken: String? = null,
+        userId: String? = null
+    ): WMXYLoginResult {
         val sid = sessionId ?: throw WMXYError.InvalidSession
         openH5Session()
         val (resolvedOutId, resolvedName) = loginCheck()
@@ -180,8 +224,34 @@ class WMXYClient {
             outid = resolvedOutId,
             userName = resolvedName,
             phone = phone,
-            devices = devices
+            devices = devices,
+            loginToken = loginToken,
+            userId = userId
         )
+    }
+
+    private fun extractAuthToken(response: JsonObject): Pair<String?, String?> {
+        val key = appKey?.takeIf { it.isNotEmpty() } ?: return null to null
+        val rawEl = response["data"] ?: response["data_"] ?: return null to null
+        val userObj: JsonObject? = when (rawEl) {
+            is JsonObject -> rawEl
+            is JsonPrimitive -> {
+                val text = rawEl.content
+                if (text.isEmpty()) null
+                else {
+                    val decrypted = WMXYCrypto.des3DecryptBase64(text, key) ?: text
+                    runCatching {
+                        val obj = parseJsonObject(decrypted.toByteArray(Charsets.UTF_8))
+                        obj.objectValue("data") ?: obj
+                    }.getOrNull()
+                }
+            }
+            else -> null
+        }
+        if (userObj == null) return null to null
+        val token = userObj.stringValue("token")?.takeIf { it.isNotEmpty() }
+        val userId = (userObj.stringValue("id") ?: userObj.stringValue("userId"))?.takeIf { it.isNotEmpty() }
+        return token to userId
     }
 
     private fun validateLogin(response: JsonObject) {
@@ -329,6 +399,7 @@ class WMXYClient {
         if (resolved.isNullOrEmpty()) throw WMXYError.InvalidResponse("未取得 outid")
 
         outid = resolved
+        lastH5ActivityAtMillis = System.currentTimeMillis()
         return resolved to payload.stringValue("name")
     }
 
@@ -358,6 +429,7 @@ class WMXYClient {
     private fun postAuth() {
         val uid = outid ?: throw WMXYError.InvalidSession
         invoke("postAuth", buildJsonObject { put("userId", uid) })
+        lastH5ActivityAtMillis = System.currentTimeMillis()
     }
 
     private fun fetchDevices(): List<DoorDevice> {
@@ -371,6 +443,12 @@ class WMXYClient {
                 put("status", 0)
             }
         ) ?: throw WMXYError.InvalidSession
+
+        val message = extractMessage(response)
+        if (isSessionExpiredMessage(message)) {
+            throw WMXYError.InvalidSession
+        }
+        lastH5ActivityAtMillis = System.currentTimeMillis()
 
         val data = response.objectValue("data") ?: JsonObject(emptyMap())
         val list = data.objectArrayValue("list") ?: response.objectArrayValue("list") ?: emptyList()
@@ -390,10 +468,14 @@ class WMXYClient {
             put("mode", mode)
         }
         val response = invoke("remotelyOpen", reqData)
-            ?: throw WMXYError.Server("开门指令未收到服务回执，请确认门锁在线")
+            ?: throw WMXYError.InvalidSession
         val message = extractMessage(response) ?: "开门指令已下发"
         if (message.contains("成功") || response.stringValue("code") == "0") {
+            lastH5ActivityAtMillis = System.currentTimeMillis()
             return@withContext message
+        }
+        if (isSessionExpiredMessage(message)) {
+            throw WMXYError.InvalidSession
         }
         throw WMXYError.Server(message)
     }
@@ -479,6 +561,13 @@ class WMXYClient {
         return runCatching {
             json.parseToJsonElement(String(bytes, Charsets.UTF_8)).asJsonObjectOrNull()
         }.getOrNull() ?: throw WMXYError.InvalidResponse("JSON 解析失败")
+    }
+
+    private fun isSessionExpiredMessage(text: String?): Boolean {
+        if (text.isNullOrEmpty()) return false
+        val lower = text.lowercase()
+        val keywords = listOf("未登录", "登录失效", "登录过期", "登录已过期", "重新登录", "session", "token")
+        return keywords.any { lower.contains(it) }
     }
 
     private fun extractMessage(response: JsonObject): String? {

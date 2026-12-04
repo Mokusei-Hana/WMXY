@@ -190,6 +190,44 @@ class WanxiaoDoor:
         }
         return self._post_signed("/registerUsersByTelAndLoginNew.action", args)
 
+    # ---------- 2c. 官方 Token 自动登录（type=3） ----------
+    def login_token(self, user_id, token):
+        args = {
+            "appCode": "M002",
+            "deviceId": self.device_id,
+            "netWork": "wifi",
+            "qudao": "guanwang",
+            "requestMethod": "cam_iface46/loginnew.action",
+            "shebeixinghao": "2206122SC",
+            "systemType": "android",
+            "telephoneInfo": "12",
+            "telephoneModel": "2206122SC",
+            "token": token,
+            "type": "3",
+            "userId": str(user_id),
+            "userName": self.phone,
+            "wanxiaoVersion": self.app_version,
+        }
+        return self._post_signed("/loginnew.action", args)
+
+    def _extract_auth_token(self, res):
+        raw = res.get("data") or res.get("data_")
+        if not raw or not self.app_key:
+            return None, None
+        try:
+            if isinstance(raw, dict):
+                info = raw
+            else:
+                text = des3_decrypt(raw, self.app_key)
+                info = json.loads(text)
+            if isinstance(info.get("data"), dict):
+                info = info["data"]
+            token = info.get("token")
+            user_id = info.get("id") or info.get("userId")
+            return (str(token) if token else None), (str(user_id) if user_id else None)
+        except Exception:
+            return None, None
+
     def _post_signed(self, path, args):
         upload = {"session": self.session_id, "data": des3_encrypt(json.dumps(args), self.app_key)}
         sign = hashlib.sha256(json.dumps(upload).encode("utf-8")).hexdigest()
@@ -308,11 +346,44 @@ class WanxiaoDoor:
         except Exception:
             return False, "%.0f 分钟前" % age_min
 
+    def try_cached_token(self):
+        """sessionId 失效时，尝试用缓存的官方长期 token(type=3) 自动续期"""
+        try:
+            with open(STATE_FILE, encoding="utf-8") as f:
+                st = json.load(f)
+        except Exception:
+            return False
+        token = st.get("login_token")
+        user_id = st.get("user_id")
+        if not token or not user_id:
+            return False
+        try:
+            self.exchange_secret()
+            res = self.login_token(user_id, token)
+            if not res.get("result_"):
+                return False
+            new_token, new_uid = self._extract_auth_token(res)
+            self._save_state({
+                "session_id": self.session_id,
+                "session_ts": time.time(),
+                "login_token": new_token or token,
+                "user_id": new_uid or str(user_id),
+            })
+            self.h5_session()
+            self.login_check()
+            self.post_auth()
+            return True
+        except Exception:
+            return False
+
     def connect(self, password=None, sms_code=None, reuse=True):
         if reuse:
             ok, age = self.try_cached_session()
             if ok:
                 print("[+] 复用登录态成功（登录于 %s）" % age)
+                return self
+            if self.try_cached_token():
+                print("[+] 官方 Token 自动续期成功")
                 return self
             if age:
                 print("[-] 缓存登录态已失效（登录于 %s），重新登录" % age)
@@ -329,7 +400,13 @@ class WanxiaoDoor:
         if not res.get("result_"):
             raise RuntimeError("登录失败: %s" % res.get("message_"))
 
-        self._save_state({"session_id": self.session_id, "session_ts": time.time()})
+        token, user_id = self._extract_auth_token(res)
+        state_patch = {"session_id": self.session_id, "session_ts": time.time()}
+        if token:
+            state_patch["login_token"] = token
+        if user_id:
+            state_patch["user_id"] = user_id
+        self._save_state(state_patch)
         self.h5_session()
         self.login_check()
         self.post_auth()
@@ -358,7 +435,13 @@ def main():
         if not res.get("result_"):
             print("登录失败:", res.get("message_"))
             return 1
-        door._save_state({"session_id": door.session_id, "session_ts": time.time()})
+        token, user_id = door._extract_auth_token(res)
+        state_patch = {"session_id": door.session_id, "session_ts": time.time()}
+        if token:
+            state_patch["login_token"] = token
+        if user_id:
+            state_patch["user_id"] = user_id
+        door._save_state(state_patch)
         door.h5_session()
         door.login_check()
         door.post_auth()

@@ -18,8 +18,16 @@ enum CredentialVault {
         var password: String
     }
 
+    struct SessionToken: Codable {
+        var phone: String
+        var userId: String
+        var token: String
+    }
+
     private static let service = "com.sakiyui.dormhome.credentials"
     private static let account = "wanxiao"
+    private static let deviceIdAccount = "device_id"
+    private static let tokenAccount = "login_token"
 
     static func save(phone: String, password: String) {
         guard let data = try? JSONEncoder().encode(Credentials(phone: phone, password: password)) else { return }
@@ -53,6 +61,77 @@ enum CredentialVault {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    static func saveDeviceId(_ deviceId: String) {
+        guard !deviceId.isEmpty, let data = deviceId.data(using: .utf8) else { return }
+        let deleteQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: deviceIdAccount
+        ]
+        SecItemDelete(deleteQuery as CFDictionary)
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: deviceIdAccount,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        SecItemAdd(addQuery as CFDictionary, nil)
+    }
+
+    static func loadDeviceId() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: deviceIdAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data,
+              let value = String(data: data, encoding: .utf8),
+              !value.isEmpty else { return nil }
+        return value
+    }
+
+    static func saveToken(phone: String, userId: String, token: String) {
+        guard !phone.isEmpty, !userId.isEmpty, !token.isEmpty,
+              let data = try? JSONEncoder().encode(SessionToken(phone: phone, userId: userId, token: token)) else { return }
+        clearToken()
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: tokenAccount,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        SecItemAdd(query as CFDictionary, nil)
+    }
+
+    static func loadToken() -> SessionToken? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: tokenAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else { return nil }
+        return try? JSONDecoder().decode(SessionToken.self, from: data)
+    }
+
+    static func clearToken() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: tokenAccount
         ]
         SecItemDelete(query as CFDictionary)
     }
@@ -156,11 +235,15 @@ final class DormStore: ObservableObject {
             self.state = decoded
         } else {
             self.state = PersistedState.fresh()
+            if let persistedDeviceId = CredentialVault.loadDeviceId() {
+                self.state.deviceId = persistedDeviceId
+            }
         }
 
         if state.deviceId.isEmpty {
-            state.deviceId = "wx-door-\(Int(Date().timeIntervalSince1970))"
+            state.deviceId = CredentialVault.loadDeviceId() ?? "wx-door-\(Int(Date().timeIntervalSince1970))"
         }
+        CredentialVault.saveDeviceId(state.deviceId)
         if state.autoRelockSeconds < 10 {
             state.autoRelockSeconds = 30
         }
@@ -181,6 +264,19 @@ final class DormStore: ObservableObject {
     var sessionId: String? { state.sessionId }
     var sessionTimestamp: Date? { state.sessionTimestamp }
     var rememberCredentials: Bool { state.rememberCredentials }
+
+    var hasSavedPassword: Bool {
+        guard state.rememberCredentials,
+              let phone = state.phone, !phone.isEmpty,
+              let saved = CredentialVault.load() else { return false }
+        return saved.phone == phone && !saved.password.isEmpty
+    }
+
+    var hasSavedAutoLoginToken: Bool {
+        guard let phone = state.phone, !phone.isEmpty,
+              let saved = CredentialVault.loadToken() else { return false }
+        return saved.phone == phone && !saved.token.isEmpty && !saved.userId.isEmpty
+    }
 
     /// 真实账号使用已授权门锁；演示模式提供 1 把模拟门锁；未登录且非演示模式为空。
     var devices: [DoorDevice] {
@@ -417,6 +513,10 @@ final class DormStore: ObservableObject {
         state.demoModeEnabled = false
         state.devices = result.devices
         state.history.removeAll { $0.isDemo }
+        if let token = result.loginToken, !token.isEmpty,
+           let userId = result.userId, !userId.isEmpty {
+            CredentialVault.saveToken(phone: result.phone, userId: userId, token: token)
+        }
         persistence()
     }
 
@@ -453,6 +553,18 @@ final class DormStore: ObservableObject {
         persistence()
     }
 
+    @discardableResult
+    func saveAutoReloginPassword(_ password: String) -> Bool {
+        guard let phone = state.phone, !phone.isEmpty, !password.isEmpty else {
+            return false
+        }
+        CredentialVault.save(phone: phone, password: password)
+        state.rememberCredentials = true
+        persistence()
+        objectWillChange.send()
+        return true
+    }
+
     func signOut() {
         state.isLoggedIn = false
         state.demoModeEnabled = false
@@ -469,6 +581,7 @@ final class DormStore: ObservableObject {
         state.lastUtilitySyncDate = nil
         state.history.removeAll { $0.isDemo }
         CredentialVault.clear()
+        CredentialVault.clearToken()
         persistence()
     }
 

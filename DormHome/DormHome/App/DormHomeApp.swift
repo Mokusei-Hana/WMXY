@@ -9,6 +9,7 @@ import SwiftUI
 
 @main
 struct DormHomeApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var store: DormStore
     @StateObject private var model: DormAppModel
 
@@ -25,6 +26,11 @@ struct DormHomeApp: App {
                 .environmentObject(model)
                 .preferredColorScheme(store.themeMode.colorScheme)
                 .tint(AppTheme.actionBlue)
+                .onChange(of: scenePhase) { _, newPhase in
+                    if newPhase == .active {
+                        model.handleSceneDidBecomeActive()
+                    }
+                }
         }
     }
 }

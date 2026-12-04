@@ -217,18 +217,23 @@ class DormStore(context: Context) {
         update { it.copy(rememberCredentials = enabled) }
     }
 
-    fun applyLogin(result: WMXYLoginResult) = update { cur ->
-        cur.copy(
-            sessionId = result.sessionId,
-            sessionTimestampMillis = result.loginTimestampMillis,
-            outid = result.outid,
-            userName = result.userName,
-            phone = result.phone,
-            isLoggedIn = true,
-            demoModeEnabled = false,
-            devices = result.devices,
-            history = cur.history.filter { !it.isDemo }
-        )
+    fun applyLogin(result: WMXYLoginResult) {
+        if (!result.loginToken.isNullOrEmpty() && !result.userId.isNullOrEmpty()) {
+            vault.saveToken(result.phone, result.userId, result.loginToken)
+        }
+        update { cur ->
+            cur.copy(
+                sessionId = result.sessionId,
+                sessionTimestampMillis = result.loginTimestampMillis,
+                outid = result.outid,
+                userName = result.userName,
+                phone = result.phone,
+                isLoggedIn = true,
+                demoModeEnabled = false,
+                devices = result.devices,
+                history = cur.history.filter { !it.isDemo }
+            )
+        }
     }
 
     fun setDemoMode(enabled: Boolean) = update { cur ->
@@ -302,6 +307,7 @@ class DormStore(context: Context) {
 
     fun signOut() {
         vault.clear()
+        vault.clearToken()
         update { cur ->
             cur.copy(
                 isLoggedIn = false,

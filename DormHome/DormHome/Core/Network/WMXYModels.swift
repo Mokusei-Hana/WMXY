@@ -207,6 +207,8 @@ struct WMXYLoginResult {
     var phone: String
     var devices: [DoorDevice]
     var loginDate: Date
+    var loginToken: String? = nil
+    var userId: String? = nil
 }
 
 // MARK: - JSON 辅助
