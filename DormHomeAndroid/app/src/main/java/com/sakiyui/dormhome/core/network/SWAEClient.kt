@@ -1,7 +1,15 @@
 package com.sakiyui.dormhome.core.network
 
 import com.sakiyui.dormhome.core.crypto.WMXYCrypto
+import com.sakiyui.dormhome.core.network.SharedHttpClient.executeCancellable
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -15,7 +23,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 完美校园「智能水电（SWAE）」只读客户端，严格对齐 iOS SWAEClient.swift。
@@ -36,11 +45,20 @@ class SWAEClient {
     }
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .build()
+    private val httpClient: OkHttpClient = SharedHttpClient.base
+
+    // 级联选房内存缓存（校区/楼栋/楼层/房间几乎不变）
+    private val zonesCache = ConcurrentHashMap<String, List<SWAEZone>>()
+    private val buildingsCache = ConcurrentHashMap<String, List<SWAEBuilding>>()
+    private val floorsCache = ConcurrentHashMap<String, List<SWAEFloor>>()
+    private val roomsCache = ConcurrentHashMap<String, List<SWAERoomOption>>()
+
+    fun clearCache() {
+        zonesCache.clear()
+        buildingsCache.clear()
+        floorsCache.clear()
+        roomsCache.clear()
+    }
 
     suspend fun fetchBoundRooms(account: String): List<SWAERoomSummary> = withContext(Dispatchers.IO) {
         val inner = invoke(
@@ -83,44 +101,92 @@ class SWAEClient {
             throw WMXYError.Server("该房间缺少 roomverify，无法查询水电")
         }
 
+        if (candidates.size == 1) {
+            return@withContext fetchRoomDetail(candidates.first(), account)
+        }
+
+        // 有限并发（最多 3 路）探测候选 roomverify，首个命中立即取消其余请求
         var lastError: Throwable? = null
-        for (candidate in candidates) {
-            try {
-                return@withContext fetchRoomDetail(candidate, account)
-            } catch (e: WMXYError.Network) {
-                throw e
-            } catch (e: Throwable) {
-                lastError = e
+        val winner = CompletableDeferred<SWAERoomDetail>()
+        val remaining = AtomicInteger(candidates.size)
+        val semaphore = Semaphore(3)
+
+        val result = runCatching {
+            coroutineScope {
+                for (candidate in candidates) {
+                    launch {
+                        semaphore.withPermit {
+                            if (winner.isCompleted) return@withPermit
+                            try {
+                                val detail = fetchRoomDetail(candidate, account)
+                                if (winner.complete(detail)) {
+                                    this@coroutineScope.coroutineContext.cancelChildren()
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: WMXYError.Network) {
+                                lastError = e
+                                if (winner.completeExceptionally(e)) {
+                                    this@coroutineScope.coroutineContext.cancelChildren()
+                                }
+                            } catch (e: Throwable) {
+                                lastError = e
+                                if (remaining.decrementAndGet() == 0 && !winner.isCompleted) {
+                                    winner.completeExceptionally(e)
+                                }
+                            }
+                        }
+                    }
+                }
+                winner.await()
             }
         }
 
-        if (lastError is WMXYError.Server && lastError.message.contains("接收数据异常")) {
+        result.getOrNull()?.let { return@withContext it }
+        val err = result.exceptionOrNull() ?: lastError
+        if (err is WMXYError.Network) throw err
+        if (err is WMXYError.Server && err.message.contains("接收数据异常")) {
             throw WMXYError.Server("该房间暂无可读取的水电表计，或尚未在完美校园绑定该房间")
         }
-        throw lastError ?: WMXYError.Server("未能读取该房间水电，请确认房间是否存在")
+        throw err ?: WMXYError.Server("未能读取该房间水电，请确认房间是否存在")
     }
 
     suspend fun fetchZones(account: String): List<SWAEZone> = withContext(Dispatchers.IO) {
-        SWAEParsing.zones(invoke("getzonelist", emptyMap(), account))
+        zonesCache[account]?.let { return@withContext it }
+        SWAEParsing.zones(invoke("getzonelist", emptyMap(), account)).also {
+            if (it.isNotEmpty()) zonesCache[account] = it
+        }
     }
 
     suspend fun fetchBuildings(zoneId: Int, account: String): List<SWAEBuilding> = withContext(Dispatchers.IO) {
-        SWAEParsing.buildings(invoke("getbuildlist", mapOf("zoneid" to JsonPrimitive(zoneId)), account))
+        val key = "$account:$zoneId"
+        buildingsCache[key]?.let { return@withContext it }
+        SWAEParsing.buildings(invoke("getbuildlist", mapOf("zoneid" to JsonPrimitive(zoneId)), account)).also {
+            if (it.isNotEmpty()) buildingsCache[key] = it
+        }
     }
 
     suspend fun fetchFloors(buildId: Int, account: String): List<SWAEFloor> = withContext(Dispatchers.IO) {
-        SWAEParsing.floors(invoke("getfloorlist", mapOf("buildid" to JsonPrimitive(buildId)), account))
+        val key = "$account:$buildId"
+        floorsCache[key]?.let { return@withContext it }
+        SWAEParsing.floors(invoke("getfloorlist", mapOf("buildid" to JsonPrimitive(buildId)), account)).also {
+            if (it.isNotEmpty()) floorsCache[key] = it
+        }
     }
 
     suspend fun fetchRooms(floorId: Int, account: String): List<SWAERoomOption> = withContext(Dispatchers.IO) {
-        SWAEParsing.rooms(invoke("getroomnumlist", mapOf("floorid" to JsonPrimitive(floorId)), account))
+        val key = "$account:$floorId"
+        roomsCache[key]?.let { return@withContext it }
+        SWAEParsing.rooms(invoke("getroomnumlist", mapOf("floorid" to JsonPrimitive(floorId)), account)).also {
+            if (it.isNotEmpty()) roomsCache[key] = it
+        }
     }
 
     suspend fun fetchH5Config(account: String): SWAEConfig = withContext(Dispatchers.IO) {
         SWAEParsing.config(invoke("geth5config", emptyMap(), account))
     }
 
-    private fun invoke(
+    private suspend fun invoke(
         cmd: String,
         payload: Map<String, JsonPrimitive>,
         account: String
@@ -150,7 +216,7 @@ class SWAEClient {
             .build()
 
         val responseBytes = try {
-            httpClient.newCall(request).execute().use { resp ->
+            httpClient.executeCancellable(request).use { resp ->
                 if (resp.code !in 200..299) {
                     if (resp.code == 403 || resp.code == 405) {
                         throw WMXYError.Network("水电服务拒绝请求（HTTP ${resp.code}），请检查请求头")
@@ -159,6 +225,8 @@ class SWAEClient {
                 }
                 resp.body?.bytes() ?: ByteArray(0)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: WMXYError) {
             throw e
         } catch (e: Exception) {

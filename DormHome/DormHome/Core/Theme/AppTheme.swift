@@ -108,42 +108,58 @@ enum AppTheme {
         return LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
     }
 
-    // MARK: MeshGradient 色板（DESIGN_SPEC §2.1）
+    // MARK: MeshGradient 色板（DESIGN_SPEC §2.1，预缓存避免逐帧分配）
+
+    private static let darkLockedMesh: [Color] = [
+        0x070B14, 0x0C1426, 0x09111F,
+        0x10203A, 0x162C4E, 0x0F1D36,
+        0x080D18, 0x0B1322, 0x060911
+    ].map { Color(hex: $0) }
+
+    private static let darkUnlockingMesh: [Color] = [
+        0x081422, 0x0E2A42, 0x0A1A2E,
+        0x103B56, 0x1A4F6E, 0x12344D,
+        0x07111D, 0x0B1C2D, 0x060D16
+    ].map { Color(hex: $0) }
+
+    private static let darkUnlockedMesh: [Color] = [
+        0x061612, 0x0A2920, 0x071C17,
+        0x0E3B2D, 0x144D3B, 0x0C3025,
+        0x05120E, 0x081D16, 0x040D0B
+    ].map { Color(hex: $0) }
+
+    private static let lightLockedMesh: [Color] = [
+        0xEEF4FC, 0xE4EFFC, 0xF2F6FC,
+        0xDCEBFA, 0xEAF3FD, 0xE3EEFA,
+        0xF5F7FA, 0xF2F5F9, 0xF7F9FC
+    ].map { Color(hex: $0) }
+
+    private static let lightUnlockingMesh: [Color] = [
+        0xE6F5FA, 0xD6EFFA, 0xEBF7FC,
+        0xCCEAF8, 0xE0F4FC, 0xD4EEF9,
+        0xF2F8FB, 0xEEF6FA, 0xF5FAFC
+    ].map { Color(hex: $0) }
+
+    private static let lightUnlockedMesh: [Color] = [
+        0xE8F8F1, 0xD9F3E7, 0xEDF9F4,
+        0xCEF0E1, 0xE2F6ED, 0xD6F2E5,
+        0xF3FAF7, 0xEFF8F4, 0xF6FBF9
+    ].map { Color(hex: $0) }
 
     static func meshColors(for state: DoorVisualState, scheme: ColorScheme) -> [Color] {
-        let hexes: [Int]
         if scheme == .dark {
             switch state {
-            case .locked:
-                hexes = [0x070B14, 0x0C1426, 0x09111F,
-                         0x10203A, 0x162C4E, 0x0F1D36,
-                         0x080D18, 0x0B1322, 0x060911]
-            case .unlocking:
-                hexes = [0x081422, 0x0E2A42, 0x0A1A2E,
-                         0x103B56, 0x1A4F6E, 0x12344D,
-                         0x07111D, 0x0B1C2D, 0x060D16]
-            case .unlocked:
-                hexes = [0x061612, 0x0A2920, 0x071C17,
-                         0x0E3B2D, 0x144D3B, 0x0C3025,
-                         0x05120E, 0x081D16, 0x040D0B]
+            case .locked: return darkLockedMesh
+            case .unlocking: return darkUnlockingMesh
+            case .unlocked: return darkUnlockedMesh
             }
         } else {
             switch state {
-            case .locked:
-                hexes = [0xEEF4FC, 0xE4EFFC, 0xF2F6FC,
-                         0xDCEBFA, 0xEAF3FD, 0xE3EEFA,
-                         0xF5F7FA, 0xF2F5F9, 0xF7F9FC]
-            case .unlocking:
-                hexes = [0xE6F5FA, 0xD6EFFA, 0xEBF7FC,
-                         0xCCEAF8, 0xE0F4FC, 0xD4EEF9,
-                         0xF2F8FB, 0xEEF6FA, 0xF5FAFC]
-            case .unlocked:
-                hexes = [0xE8F8F1, 0xD9F3E7, 0xEDF9F4,
-                         0xCEF0E1, 0xE2F6ED, 0xD6F2E5,
-                         0xF3FAF7, 0xEFF8F4, 0xF6FBF9]
+            case .locked: return lightLockedMesh
+            case .unlocking: return lightUnlockingMesh
+            case .unlocked: return lightUnlockedMesh
             }
         }
-        return hexes.map { Color(hex: $0) }
     }
 
     /// 环境光晕颜色（叠加在 MeshGradient 之上，增加纵深）。

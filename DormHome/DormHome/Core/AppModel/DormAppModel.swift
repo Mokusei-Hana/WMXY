@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import Observation
 import SwiftUI
 import UIKit
 
@@ -39,56 +40,110 @@ struct ToastMessage: Identifiable, Equatable {
     var style: Style
 }
 
-// MARK: - 触觉
+// MARK: - 触觉（复用生成器并预热）
 
+@MainActor
 enum Haptics {
+    private static let lightGenerator: UIImpactFeedbackGenerator = {
+        let generator = UIImpactFeedbackGenerator(style: .light)
+        generator.prepare()
+        return generator
+    }()
+
+    private static let mediumGenerator: UIImpactFeedbackGenerator = {
+        let generator = UIImpactFeedbackGenerator(style: .medium)
+        generator.prepare()
+        return generator
+    }()
+
+    private static let heavyGenerator: UIImpactFeedbackGenerator = {
+        let generator = UIImpactFeedbackGenerator(style: .heavy)
+        generator.prepare()
+        return generator
+    }()
+
+    private static let notificationGenerator: UINotificationFeedbackGenerator = {
+        let generator = UINotificationFeedbackGenerator()
+        generator.prepare()
+        return generator
+    }()
+
     static func impact(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
-        UIImpactFeedbackGenerator(style: style).impactOccurred()
+        let generator: UIImpactFeedbackGenerator
+        switch style {
+        case .light: generator = lightGenerator
+        case .medium: generator = mediumGenerator
+        case .heavy: generator = heavyGenerator
+        default: generator = UIImpactFeedbackGenerator(style: style)
+        }
+        generator.impactOccurred()
+        generator.prepare()
     }
 
     static func notify(_ type: UINotificationFeedbackGenerator.FeedbackType) {
-        UINotificationFeedbackGenerator().notificationOccurred(type)
+        notificationGenerator.notificationOccurred(type)
+        notificationGenerator.prepare()
+    }
+}
+
+// MARK: - 独立倒计时状态（隔离每秒重绘，仅锁芯组件订阅）
+
+@Observable
+@MainActor
+final class DoorCountdownState {
+    var remaining: Int?
+    var total: Int = 30
+
+    var progress: Double {
+        guard let remaining, total > 0 else { return 0 }
+        return 1 - Double(remaining) / Double(total)
     }
 }
 
 // MARK: - App Model
 
+@Observable
 @MainActor
-final class DormAppModel: ObservableObject {
+final class DormAppModel {
 
     let store: DormStore
+    let countdown = DoorCountdownState()
+
     private let client = WMXYClient()
     private let swae = SWAEClient()
 
-    @Published var selectedTab: AppTab = .home
-    @Published var doorState: DoorVisualState = .locked
-    @Published var selectedDeviceID: String?
-    @Published var isBusy = false
-    @Published var isRefreshing = false
-    @Published var unlockCountdown: Int?
-    @Published var showLogin = false
-    @Published var loginNotice: String?
-    @Published var toast: ToastMessage?
-    @Published var lastOperationText: String?
+    var selectedTab: AppTab = .home
+    var doorState: DoorVisualState = .locked
+    var selectedDeviceID: String?
+    var isBusy = false
+    var isRefreshing = false
+    var showLogin = false
+    var loginNotice: String?
+    var toast: ToastMessage?
+    var lastOperationText: String?
 
     // MARK: 水电状态
-    @Published var isUtilitiesLoading = false
-    @Published var utilitiesError: String?
-    @Published var utilityConfig: SWAEConfig?
+    var isUtilitiesLoading = false
+    var utilitiesError: String?
+    var utilityConfig: SWAEConfig?
 
-    private var isSessionReady = false
-    private var sessionPrepareTask: Task<Void, Error>?
-    private var relockTask: Task<Void, Never>?
-    private var toastTask: Task<Void, Never>?
-    private var operationStartedAt: Date?
+    @ObservationIgnored private var isSessionReady = false
+    @ObservationIgnored private var sessionPrepareTask: Task<Void, Error>?
+    @ObservationIgnored nonisolated(unsafe) private var relockTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var operationStartedAt: Date?
+    @ObservationIgnored private var lastUtilitiesRefreshAt: Date?
+    @ObservationIgnored private var utilitiesRefreshTask: Task<Void, Never>?
+
+    private static let utilityConfigTTL: TimeInterval = 24 * 60 * 60
 
     init(store: DormStore) {
         self.store = store
         self.selectedDeviceID = store.devices.first?.deviceId
+        self.utilityConfig = store.utilityConfig
+        self.countdown.total = max(1, store.autoRelockSeconds)
         if store.isLoggedIn, let outid = store.outid, !outid.isEmpty {
-            Task { @MainActor [weak self] in
-                await self?.refreshUtilities(silent: true)
-            }
+            scheduleUtilitiesRefresh(minInterval: 0)
         }
     }
 
@@ -113,10 +168,7 @@ final class DormAppModel: ObservableObject {
 
     var relockTotal: Int { max(1, store.autoRelockSeconds) }
 
-    var relockProgress: Double {
-        guard let unlockCountdown else { return 0 }
-        return 1 - Double(unlockCountdown) / Double(relockTotal)
-    }
+    var relockProgress: Double { countdown.progress }
 
     var statusLabel: String {
         switch doorState {
@@ -125,8 +177,8 @@ final class DormAppModel: ObservableObject {
         case .unlocking:
             return "开锁中…"
         case .unlocked:
-            if let unlockCountdown {
-                return "已开锁 · \(unlockCountdown)s"
+            if let remaining = countdown.remaining {
+                return "已开锁 · \(remaining)s"
             }
             return "已开锁"
         }
@@ -172,7 +224,7 @@ final class DormAppModel: ObservableObject {
             do {
                 let successMessage: String
                 if store.isLoggedIn {
-                    _ = try await withSessionRetry {
+                    _ = try await withSessionRetry(includeDevices: false) {
                         try await client.openDoor(device)
                     }
                     successMessage = "开锁成功"
@@ -212,7 +264,7 @@ final class DormAppModel: ObservableObject {
         withAnimation(AppTheme.stateSpring) {
             doorState = .locked
         }
-        unlockCountdown = nil
+        countdown.remaining = nil
 
         let device = selectedDevice
         if let device {
@@ -254,7 +306,8 @@ final class DormAppModel: ObservableObject {
     private func startRelockCountdown() {
         stopRelockCountdown()
         let total = relockTotal
-        unlockCountdown = total
+        countdown.total = total
+        countdown.remaining = total
         relockTask = Task { @MainActor [weak self] in
             guard let self else { return }
             var remaining = total
@@ -263,7 +316,7 @@ final class DormAppModel: ObservableObject {
                 if Task.isCancelled { return }
                 remaining -= 1
                 withAnimation(.linear(duration: 0.22)) {
-                    self.unlockCountdown = remaining
+                    self.countdown.remaining = remaining
                 }
             }
             if !Task.isCancelled {
@@ -286,7 +339,7 @@ final class DormAppModel: ObservableObject {
             defer { isRefreshing = false }
             if store.isLoggedIn {
                 do {
-                    let list = try await withSessionRetry {
+                    let list = try await withSessionRetry(includeDevices: false) {
                         try await client.fetchDevicesAfterLogin()
                     }
                     store.updateDevices(list)
@@ -313,9 +366,17 @@ final class DormAppModel: ObservableObject {
     var hasLiveUtilities: Bool { store.roomDetail != nil }
     var utilityDataStateLabel: String { hasLiveUtilities ? "实时数据" : "演示数据" }
 
-    func scheduleUtilitiesRefresh() {
-        Task { @MainActor [weak self] in
-            await self?.refreshUtilities(silent: true)
+    func scheduleUtilitiesRefresh(minInterval: TimeInterval = 8) {
+        if utilitiesRefreshTask != nil { return }
+        if minInterval > 0,
+           let last = lastUtilitiesRefreshAt,
+           Date().timeIntervalSince(last) < minInterval {
+            return
+        }
+        utilitiesRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.utilitiesRefreshTask = nil }
+            await self.refreshUtilities(silent: true)
         }
     }
 
@@ -323,9 +384,24 @@ final class DormAppModel: ObservableObject {
     func refreshUtilities(silent: Bool = false) async {
         guard !isUtilitiesLoading else { return }
         isUtilitiesLoading = true
-        defer { isUtilitiesLoading = false }
+        defer {
+            isUtilitiesLoading = false
+            lastUtilitiesRefreshAt = Date()
+        }
 
         let account = utilityAccount
+        let shouldFetchConfig: Bool = {
+            guard store.utilityConfig != nil, let updatedAt = store.utilityConfigUpdatedAt else {
+                return true
+            }
+            return Date().timeIntervalSince(updatedAt) >= Self.utilityConfigTTL
+        }()
+
+        // 若 H5Config 超过 24h TTL 或未缓存，与主查询并行拉取，不增加总 RTT。
+        async let configTask: SWAEConfig? = shouldFetchConfig
+            ? (try? await swae.fetchH5Config(account: account))
+            : nil
+
         do {
             let rooms = try await swae.fetchBoundRooms(account: account)
             store.applyBoundRooms(rooms)
@@ -366,8 +442,11 @@ final class DormAppModel: ObservableObject {
             }
         }
 
-        if let config = try? await swae.fetchH5Config(account: account) {
+        if let config = await configTask {
+            store.applyUtilityConfig(config)
             utilityConfig = config
+        } else if utilityConfig == nil {
+            utilityConfig = store.utilityConfig
         }
     }
 
@@ -488,7 +567,6 @@ final class DormAppModel: ObservableObject {
     }
 
     private func applyLogin(_ result: WMXYLoginResult, password: String?) {
-        store.applyLogin(result)
         if !store.rememberCredentials {
             CredentialVault.clear()
         } else if let password, !password.isEmpty {
@@ -496,9 +574,10 @@ final class DormAppModel: ObservableObject {
         } else if let existing = CredentialVault.load(), existing.phone != result.phone {
             CredentialVault.clear()
         }
+        store.applyLogin(result)
         isSessionReady = true
         stopRelockCountdown()
-        unlockCountdown = nil
+        countdown.remaining = nil
         doorState = .locked
         selectedDeviceID = result.devices.first?.deviceId
         showLogin = false
@@ -506,12 +585,12 @@ final class DormAppModel: ObservableObject {
         lastOperationText = nil
         Haptics.notify(.success)
         showToast("登录成功，已同步 \(result.devices.count) 把门锁", style: .success)
-        scheduleUtilitiesRefresh()
+        scheduleUtilitiesRefresh(minInterval: 0)
     }
 
     func setDemoMode(_ enabled: Bool) {
         stopRelockCountdown()
-        unlockCountdown = nil
+        countdown.remaining = nil
         withAnimation(AppTheme.stateSpring) {
             doorState = .locked
         }
@@ -523,10 +602,16 @@ final class DormAppModel: ObservableObject {
     }
 
     func signOut() {
-        client.reset()
+        Task {
+            await client.reset()
+            await swae.clearCache()
+        }
         isSessionReady = false
+        lastUtilitiesRefreshAt = nil
+        utilitiesRefreshTask?.cancel()
+        utilitiesRefreshTask = nil
         stopRelockCountdown()
-        unlockCountdown = nil
+        countdown.remaining = nil
         doorState = .locked
         selectedDeviceID = nil
         store.signOut()
@@ -543,9 +628,11 @@ final class DormAppModel: ObservableObject {
 
     func handleSceneDidBecomeActive() {
         guard store.isLoggedIn else { return }
-        guard !isSessionReady || client.isH5SessionStale(threshold: 10 * 60) else { return }
         Task { @MainActor [weak self] in
-            try? await self?.prepareSession()
+            guard let self else { return }
+            let stale = await self.client.isH5SessionStale(threshold: 10 * 60)
+            guard !self.isSessionReady || stale else { return }
+            try? await self.prepareSession(includeDevices: self.store.devices.isEmpty)
         }
     }
 
@@ -563,25 +650,31 @@ final class DormAppModel: ObservableObject {
         }
     }
 
-    private func withSessionRetry<T>(_ operation: () async throws -> T) async throws -> T {
-        try await prepareSession()
+    private func withSessionRetry<T>(
+        includeDevices: Bool = true,
+        _ operation: () async throws -> T
+    ) async throws -> T {
+        try await prepareSession(includeDevices: includeDevices)
         do {
             return try await operation()
         } catch WMXYError.invalidSession, WMXYError.missingParams {
             isSessionReady = false
-            try await prepareSession(forceRefresh: true)
+            try await prepareSession(forceRefresh: true, includeDevices: includeDevices)
             return try await operation()
         }
     }
 
-    private func prepareSession(forceRefresh: Bool = false) async throws {
+    private func prepareSession(
+        forceRefresh: Bool = false,
+        includeDevices: Bool = true
+    ) async throws {
         guard store.isLoggedIn else { return }
-        if !forceRefresh, isSessionReady, !client.isH5SessionStale() {
+        if !forceRefresh, isSessionReady, !(await client.isH5SessionStale()) {
             return
         }
         if let running = sessionPrepareTask {
             try await running.value
-            if !forceRefresh, isSessionReady, !client.isH5SessionStale() {
+            if !forceRefresh, isSessionReady, !(await client.isH5SessionStale()) {
                 return
             }
         }
@@ -590,9 +683,13 @@ final class DormAppModel: ObservableObject {
             guard let self else { return }
             if let cached = self.store.sessionId, !cached.isEmpty {
                 do {
-                    let result = try await self.client.resume(sessionId: cached, phone: self.store.phone ?? "")
+                    let result = try await self.client.resume(
+                        sessionId: cached,
+                        phone: self.store.phone ?? "",
+                        includeDevices: includeDevices
+                    )
                     self.isSessionReady = true
-                    self.store.applyLogin(result)
+                    self.store.applyLogin(result, preserveExistingDevices: !includeDevices)
                     self.scheduleUtilitiesRefresh()
                     return
                 } catch let error as WMXYError {
@@ -614,10 +711,11 @@ final class DormAppModel: ObservableObject {
                         phone: savedToken.phone,
                         userId: savedToken.userId,
                         token: savedToken.token,
-                        deviceId: self.store.deviceId
+                        deviceId: self.store.deviceId,
+                        includeDevices: includeDevices
                     )
                     self.isSessionReady = true
-                    self.store.applyLogin(result)
+                    self.store.applyLogin(result, preserveExistingDevices: !includeDevices)
                     self.scheduleUtilitiesRefresh()
                     return
                 } catch let error as WMXYError {
@@ -639,10 +737,11 @@ final class DormAppModel: ObservableObject {
             let result = try await self.client.loginPassword(
                 phone: credentials.phone,
                 password: credentials.password,
-                deviceId: self.store.deviceId
+                deviceId: self.store.deviceId,
+                includeDevices: includeDevices
             )
             self.isSessionReady = true
-            self.store.applyLogin(result)
+            self.store.applyLogin(result, preserveExistingDevices: !includeDevices)
             self.scheduleUtilitiesRefresh()
         }
 

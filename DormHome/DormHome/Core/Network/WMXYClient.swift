@@ -9,7 +9,7 @@
 
 import Foundation
 
-final class WMXYClient {
+actor WMXYClient {
 
     // MARK: - 常量
 
@@ -36,18 +36,26 @@ final class WMXYClient {
     private var finalURL: URL?
     private var rsaPrivateKey: SecKey?
 
-    private let redirectDelegate = RedirectBlockingDelegate()
-    private lazy var h5Session: URLSession = {
+    private let redirectDelegate: RedirectBlockingDelegate
+    private let cookieStorage: HTTPCookieStorage
+    private let h5Session: URLSession
+
+    init() {
+        let delegate = RedirectBlockingDelegate()
+        let storage = HTTPCookieStorage()
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = timeout
-        configuration.timeoutIntervalForResource = timeout * 2
-        configuration.httpCookieStorage = .shared
+        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForResource = 60
+        configuration.httpCookieStorage = storage
         configuration.httpShouldSetCookies = true
         configuration.httpCookieAcceptPolicy = .always
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.urlCache = nil
-        return URLSession(configuration: configuration, delegate: redirectDelegate, delegateQueue: nil)
-    }()
+
+        self.redirectDelegate = delegate
+        self.cookieStorage = storage
+        self.h5Session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+    }
 
     func reset() {
         sessionId = nil
@@ -66,7 +74,12 @@ final class WMXYClient {
 
     // MARK: - 登录
 
-    func loginPassword(phone: String, password: String, deviceId: String) async throws -> WMXYLoginResult {
+    func loginPassword(
+        phone: String,
+        password: String,
+        deviceId: String,
+        includeDevices: Bool = true
+    ) async throws -> WMXYLoginResult {
         try await exchangeSecret()
 
         let args: [String: Any] = [
@@ -89,7 +102,12 @@ final class WMXYClient {
         let response = try await postSigned(path: "loginnew.action", args: args)
         try validateLogin(response)
         let auth = extractAuthToken(from: response)
-        return try await completeLogin(phone: phone, loginToken: auth.token, userId: auth.userId)
+        return try await completeLogin(
+            phone: phone,
+            loginToken: auth.token,
+            userId: auth.userId,
+            includeDevices: includeDevices
+        )
     }
 
     func sendSMSCode(phone: String, deviceId: String) async throws {
@@ -133,7 +151,13 @@ final class WMXYClient {
     }
 
     /// 官方 type = "3" 令牌自动登录（无需密码与短信验证码，并支持服务端滑动刷新 token）。
-    func loginWithToken(phone: String, userId: String, token: String, deviceId: String) async throws -> WMXYLoginResult {
+    func loginWithToken(
+        phone: String,
+        userId: String,
+        token: String,
+        deviceId: String,
+        includeDevices: Bool = true
+    ) async throws -> WMXYLoginResult {
         try await exchangeSecret()
 
         let args: [String: Any] = [
@@ -158,27 +182,33 @@ final class WMXYClient {
         return try await completeLogin(
             phone: phone,
             loginToken: auth.token ?? token,
-            userId: auth.userId ?? userId
+            userId: auth.userId ?? userId,
+            includeDevices: includeDevices
         )
     }
 
-    /// 复用缓存 session，只走 ③ 授权 → ④ loginCheck → ⑤ postAuth → ⑥ pageList。
-    func resume(sessionId: String, phone: String) async throws -> WMXYLoginResult {
+    /// 复用缓存 session，走 ③ 授权 → ④ loginCheck → ⑤ postAuth（按需走 ⑥ pageList）。
+    func resume(
+        sessionId: String,
+        phone: String,
+        includeDevices: Bool = true
+    ) async throws -> WMXYLoginResult {
         self.sessionId = sessionId
         self.appKey = nil
-        return try await completeLogin(phone: phone)
+        return try await completeLogin(phone: phone, includeDevices: includeDevices)
     }
 
     private func completeLogin(
         phone: String,
         loginToken: String? = nil,
-        userId: String? = nil
+        userId: String? = nil,
+        includeDevices: Bool = true
     ) async throws -> WMXYLoginResult {
         guard let sessionId else { throw WMXYError.invalidSession }
         try await openH5Session()
         let check = try await loginCheck()
         try await postAuth()
-        let devices = try await fetchDevices()
+        let devices = includeDevices ? try await fetchDevices() : []
         return WMXYLoginResult(
             sessionId: sessionId,
             outid: check.outid,
@@ -328,7 +358,7 @@ final class WMXYClient {
             if let headerFields = response.allHeaderFields as? [String: String] {
                 let cookies = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: currentURL)
                 for cookie in cookies {
-                    h5Session.configuration.httpCookieStorage?.setCookie(cookie)
+                    cookieStorage.setCookie(cookie)
                 }
             }
             if (300..<400).contains(response.statusCode),
@@ -542,16 +572,16 @@ final class WMXYClient {
     }
 
     private func clearCookies() {
-        guard let cookies = HTTPCookieStorage.shared.cookies else { return }
+        guard let cookies = cookieStorage.cookies else { return }
         for cookie in cookies {
-            HTTPCookieStorage.shared.deleteCookie(cookie)
+            cookieStorage.deleteCookie(cookie)
         }
     }
 }
 
 // MARK: - 阻止自动重定向
 
-private final class RedirectBlockingDelegate: NSObject, URLSessionTaskDelegate {
+private final class RedirectBlockingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,

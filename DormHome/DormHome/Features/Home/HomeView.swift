@@ -8,8 +8,8 @@
 import SwiftUI
 
 struct HomeView: View {
-    @EnvironmentObject private var store: DormStore
-    @EnvironmentObject private var model: DormAppModel
+    @Environment(DormStore.self) private var store
+    @Environment(DormAppModel.self) private var model
 
     private var greeting: String {
         let hour = Calendar.current.component(.hour, from: Date())
@@ -29,22 +29,19 @@ struct HomeView: View {
 
     var body: some View {
         NavigationStack {
-            ZStack {
-                AmbientBackgroundView(state: model.doorState)
-
-                ScrollView {
-                    VStack(spacing: AppTheme.moduleSpacing) {
-                        header
-                        DoorHeroCard()
-                        servicesSection
-                    }
-                    .padding(.horizontal, AppTheme.screenPadding)
-                    .padding(.top, 8)
-                    .padding(.bottom, 56)
+            ScrollView {
+                VStack(spacing: AppTheme.moduleSpacing) {
+                    header
+                    DoorHeroCard()
+                    servicesSection
                 }
-                .scrollIndicators(.hidden)
-                .scrollEdgeEffectStyle(.soft, for: .top)
+                .padding(.horizontal, AppTheme.screenPadding)
+                .padding(.top, 8)
+                .padding(.bottom, 56)
             }
+            .scrollIndicators(.hidden)
+            .scrollEdgeEffectStyle(.soft, for: .top)
+            .containerBackground(.clear, for: .navigation)
             .navigationDestination(for: DormServiceModule.self) { module in
                 ModuleDestinationView(module: module)
             }
@@ -186,18 +183,21 @@ struct HomeView: View {
 }
 
 private struct HomeViewPreview: View {
-    @StateObject private var store = DormStore()
-    @StateObject private var model: DormAppModel
+    @State private var store: DormStore
+    @State private var model: DormAppModel
 
     init() {
         let store = DormStore()
-        _store = StateObject(wrappedValue: store)
-        _model = StateObject(wrappedValue: DormAppModel(store: store))
+        _store = State(initialValue: store)
+        _model = State(initialValue: DormAppModel(store: store))
     }
 
     var body: some View {
-        HomeView()
-            .environmentObject(store)
-            .environmentObject(model)
+        ZStack {
+            AmbientBackgroundView(state: model.doorState)
+            HomeView()
+        }
+        .environment(store)
+        .environment(model)
     }
 }

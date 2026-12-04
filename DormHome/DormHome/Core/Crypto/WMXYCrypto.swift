@@ -123,8 +123,25 @@ enum WMXYCrypto {
 
     // MARK: - SHA-256
 
+    private static let lowerHexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+    private static let upperHexDigits: [UInt8] = Array("0123456789ABCDEF".utf8)
+    private static let unreservedTable: [Bool] = {
+        var table = Array(repeating: false, count: 256)
+        for byte in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~".utf8 {
+            table[Int(byte)] = true
+        }
+        return table
+    }()
+
     static func sha256Hex(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hash(data: data)
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(64)
+        for byte in digest {
+            bytes.append(lowerHexDigits[Int(byte >> 4)])
+            bytes.append(lowerHexDigits[Int(byte & 0x0F)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     static func sha256Hex(_ string: String) -> String {
@@ -135,17 +152,19 @@ enum WMXYCrypto {
 
     /// RFC 3986 严格百分号编码：只保留 unreserved 字符（A-Z a-z 0-9 - . _ ~）。
     static func strictPercentEncode(_ value: String) -> String {
-        let unreserved = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~".utf8)
-        var result = ""
-        result.reserveCapacity(value.utf8.count * 3)
-        for byte in value.utf8 {
-            if unreserved.contains(byte) {
-                result.append(Character(UnicodeScalar(byte)))
+        let utf8 = value.utf8
+        var output: [UInt8] = []
+        output.reserveCapacity(utf8.count * 3)
+        for byte in utf8 {
+            if unreservedTable[Int(byte)] {
+                output.append(byte)
             } else {
-                result += String(format: "%%%02X", byte)
+                output.append(0x25) // '%'
+                output.append(upperHexDigits[Int(byte >> 4)])
+                output.append(upperHexDigits[Int(byte & 0x0F)])
             }
         }
-        return result
+        return String(decoding: output, as: UTF8.self)
     }
 
     // MARK: - RSA

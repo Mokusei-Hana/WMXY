@@ -345,9 +345,12 @@ struct SWAEConfig: Codable, Hashable {
         hasSubsidy: false
     )
 
+    private static let priceRegex = try? NSRegularExpression(
+        pattern: "([0-9]+(?:\\.[0-9]+)?)\\s*元\\s*[/／]?\\s*(度|吨)"
+    )
+
     private static func price(in text: String) -> Double? {
-        let pattern = "([0-9]+(?:\\.[0-9]+)?)\\s*元\\s*[/／]?\\s*(度|吨)"
-        guard let regex = try? NSRegularExpression(pattern: pattern),
+        guard let regex = priceRegex,
               let match = regex.firstMatch(
                 in: text,
                 range: NSRange(text.startIndex..<text.endIndex, in: text)
@@ -373,6 +376,9 @@ enum SWAEParsing {
         return nil
     }
 
+    private static let numberRegex = try? NSRegularExpression(pattern: "[-+]?[0-9]*\\.?[0-9]+")
+    private static let htmlTagRegex = try? NSRegularExpression(pattern: "<[^>]+>")
+
     static func double(_ value: Any?) -> Double? {
         guard let value else { return nil }
         if let number = value as? NSNumber { return number.doubleValue }
@@ -383,8 +389,12 @@ enum SWAEParsing {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .replacingOccurrences(of: ",", with: "")
             if let parsed = Double(cleaned) { return parsed }
-            let pattern = "[-+]?[0-9]*\\.?[0-9]+"
-            if let range = cleaned.range(of: pattern, options: .regularExpression),
+            if let regex = numberRegex,
+               let match = regex.firstMatch(
+                in: cleaned,
+                range: NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+               ),
+               let range = Range(match.range, in: cleaned),
                let parsed = Double(cleaned[range]) {
                 return parsed
             }
@@ -596,11 +606,13 @@ enum SWAEParsing {
     }
 
     static func stripHTML(_ html: String) -> String {
-        var text = html.replacingOccurrences(
-            of: "<[^>]+>",
-            with: " ",
-            options: .regularExpression
-        )
+        var text: String
+        if let regex = htmlTagRegex {
+            let range = NSRange(html.startIndex..<html.endIndex, in: html)
+            text = regex.stringByReplacingMatches(in: html, range: range, withTemplate: " ")
+        } else {
+            text = html
+        }
         let entities = [
             "&nbsp;": " ",
             "&amp;": "&",

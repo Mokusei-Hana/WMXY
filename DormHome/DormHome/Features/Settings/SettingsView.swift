@@ -8,8 +8,8 @@
 import SwiftUI
 
 struct SettingsView: View {
-    @EnvironmentObject private var store: DormStore
-    @EnvironmentObject private var model: DormAppModel
+    @Environment(DormStore.self) private var store
+    @Environment(DormAppModel.self) private var model
 
     @State private var showSignOutConfirm = false
     @State private var showClearHistoryConfirm = false
@@ -22,26 +22,23 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationStack {
-            ZStack {
-                AmbientBackgroundView(state: model.doorState)
-
-                ScrollView {
-                    VStack(spacing: AppTheme.moduleSpacing) {
-                        header
-                        accountCard
-                        appearanceCard
-                        doorCard
-                        modulesCard
-                        dataCard
-                        aboutCard
-                    }
-                    .padding(.horizontal, AppTheme.screenPadding)
-                    .padding(.top, 8)
-                    .padding(.bottom, 56)
+            ScrollView {
+                VStack(spacing: AppTheme.moduleSpacing) {
+                    header
+                    accountCard
+                    appearanceCard
+                    doorCard
+                    modulesCard
+                    dataCard
+                    aboutCard
                 }
-                .scrollIndicators(.hidden)
-                .scrollEdgeEffectStyle(.soft, for: .top)
+                .padding(.horizontal, AppTheme.screenPadding)
+                .padding(.top, 8)
+                .padding(.bottom, 56)
             }
+            .scrollIndicators(.hidden)
+            .scrollEdgeEffectStyle(.soft, for: .top)
+            .containerBackground(.clear, for: .navigation)
             .toolbar(.hidden, for: .navigationBar)
         }
         .fontDesign(.rounded)

@@ -22,6 +22,9 @@ object WMXYCrypto {
     const val DES_IV = "66666666"
     const val H5_AES_KEY = "r8xRjp877LzkoVUt"
 
+    private val HEX_LOWER = "0123456789abcdef".toCharArray()
+    private val HEX_UPPER = "0123456789ABCDEF".toCharArray()
+
     // MARK: - 3DES-CBC
 
     fun des3EncryptBase64(plaintext: String, key: String, iv: String = DES_IV): String? {
@@ -82,11 +85,13 @@ object WMXYCrypto {
 
     fun sha256Hex(data: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(data)
-        val sb = StringBuilder(digest.size * 2)
-        for (b in digest) {
-            sb.append(String.format("%02x", b.toInt() and 0xFF))
+        val out = CharArray(digest.size * 2)
+        for (i in digest.indices) {
+            val v = digest[i].toInt() and 0xFF
+            out[i * 2] = HEX_LOWER[v ushr 4]
+            out[i * 2 + 1] = HEX_LOWER[v and 0x0F]
         }
-        return sb.toString()
+        return String(out)
     }
 
     fun sha256Hex(text: String): String = sha256Hex(text.toByteArray(Charsets.UTF_8))
@@ -105,7 +110,9 @@ object WMXYCrypto {
             if (isUnreserved) {
                 sb.append(c.toChar())
             } else {
-                sb.append(String.format("%%%02X", c))
+                sb.append('%')
+                sb.append(HEX_UPPER[c ushr 4])
+                sb.append(HEX_UPPER[c and 0x0F])
             }
         }
         return sb.toString()

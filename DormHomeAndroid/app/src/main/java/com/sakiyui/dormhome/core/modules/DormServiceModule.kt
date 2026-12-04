@@ -1,12 +1,8 @@
 package com.sakiyui.dormhome.core.modules
 
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AcUnit
-import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.CreditCard
-import androidx.compose.material.icons.rounded.History
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import com.sakiyui.dormhome.ui.icons.DormIcons
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -36,7 +32,7 @@ object ModuleRegistry {
             kind = ServiceModuleKind.UTILITIES,
             title = "水电费",
             subtitle = "电量余量与用水余额",
-            icon = Icons.Rounded.Bolt,
+            icon = DormIcons.Bolt,
             accentDark = Color(0xFFFFD60A),
             accentLight = Color(0xFFD98A00),
             badge = null
@@ -45,7 +41,7 @@ object ModuleRegistry {
             kind = ServiceModuleKind.HISTORY,
             title = "开门记录",
             subtitle = "每一次开锁与回锁",
-            icon = Icons.Rounded.History,
+            icon = DormIcons.History,
             accentDark = Color(0xFF34D399),
             accentLight = Color(0xFF16A34A),
             badge = null
@@ -54,7 +50,7 @@ object ModuleRegistry {
             kind = ServiceModuleKind.CLIMATE,
             title = "空调控温",
             subtitle = "回寝前提前降温",
-            icon = Icons.Rounded.AcUnit,
+            icon = DormIcons.AcUnit,
             accentDark = Color(0xFF38BDF8),
             accentLight = Color(0xFF0284C7),
             badge = "即将接入"
@@ -63,7 +59,7 @@ object ModuleRegistry {
             kind = ServiceModuleKind.CAMPUS_CARD,
             title = "校园一卡通",
             subtitle = "余额与消费流水",
-            icon = Icons.Rounded.CreditCard,
+            icon = DormIcons.CreditCard,
             accentDark = Color(0xFFC084FC),
             accentLight = Color(0xFF9333EA),
             badge = "即将接入"

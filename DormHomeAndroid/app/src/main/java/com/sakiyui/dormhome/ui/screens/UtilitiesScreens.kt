@@ -23,20 +23,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.AcUnit
-import androidx.compose.material.icons.rounded.Apartment
-import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Contactless
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.School
-import androidx.compose.material.icons.rounded.Speed
-import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.UnfoldMore
-import androidx.compose.material.icons.rounded.WaterDrop
-import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -52,11 +38,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -89,12 +75,15 @@ import com.sakiyui.dormhome.core.viewmodel.DormAppViewModel
 import com.sakiyui.dormhome.core.viewmodel.ToastStyle
 import com.sakiyui.dormhome.ui.components.DormCard
 import com.sakiyui.dormhome.ui.components.SectionHeader
+import com.sakiyui.dormhome.ui.icons.DormIcons
 import com.sakiyui.dormhome.ui.theme.DormTheme
-import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+
+private val DEMO_MD_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd", Locale.CHINA)
+private val DEMO_WK_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE", Locale.CHINA)
 
 // MARK: - 生活 Tab
 
@@ -155,7 +144,7 @@ fun LifeScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    Icon(Icons.Rounded.Tune, null, tint = colors.textPrimary, modifier = Modifier.size(14.dp))
+                    Icon(DormIcons.Tune, null, tint = colors.textPrimary, modifier = Modifier.size(14.dp))
                     Text("管理", color = colors.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
@@ -209,7 +198,6 @@ fun UtilitiesContent(
     viewModel: DormAppViewModel
 ) {
     val colors = DormTheme.colors
-    val scope = rememberCoroutineScope()
     var showRoomPicker by remember { mutableStateOf(false) }
     var selectedMeterId by remember { mutableStateOf<String?>(null) }
 
@@ -266,7 +254,7 @@ fun UtilitiesContent(
                         if (persisted.boundRooms.size > 1) {
                             Spacer(Modifier.width(4.dp))
                             Icon(
-                                imageVector = Icons.Rounded.UnfoldMore,
+                                imageVector = DormIcons.UnfoldMore,
                                 contentDescription = "切换宿舍",
                                 tint = colors.textSecondary,
                                 modifier = Modifier.size(16.dp)
@@ -282,7 +270,7 @@ fun UtilitiesContent(
                             DropdownMenuItem(
                                 text = { Text(room.roomFullName) },
                                 leadingIcon = if (room.roomVerify == persisted.selectedRoomVerify) {
-                                    { Icon(Icons.Rounded.Check, null, modifier = Modifier.size(16.dp)) }
+                                    { Icon(DormIcons.Check, null, modifier = Modifier.size(16.dp)) }
                                 } else null,
                                 onClick = {
                                     roomMenuExpanded = false
@@ -293,7 +281,7 @@ fun UtilitiesContent(
                         HorizontalDivider()
                         DropdownMenuItem(
                             text = { Text("选择其他宿舍…") },
-                            leadingIcon = { Icon(Icons.Rounded.Apartment, null, modifier = Modifier.size(16.dp)) },
+                            leadingIcon = { Icon(DormIcons.Apartment, null, modifier = Modifier.size(16.dp)) },
                             onClick = {
                                 roomMenuExpanded = false
                                 showRoomPicker = true
@@ -322,7 +310,7 @@ fun UtilitiesContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    Icon(Icons.Rounded.Apartment, null, tint = colors.textPrimary, modifier = Modifier.size(14.dp))
+                    Icon(DormIcons.Apartment, null, tint = colors.textPrimary, modifier = Modifier.size(14.dp))
                     Text("选房", color = colors.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
@@ -333,7 +321,7 @@ fun UtilitiesContent(
                         .size(36.dp)
                         .clip(CircleShape)
                         .clickable(enabled = !ui.isUtilitiesLoading) {
-                            scope.launch { viewModel.refreshUtilities(silent = false) }
+                            viewModel.triggerUtilitiesRefresh(silent = false)
                         },
                     shape = CircleShape,
                     color = colors.surfaceElevated,
@@ -347,7 +335,7 @@ fun UtilitiesContent(
                                 color = colors.actionBlue
                             )
                         } else {
-                            Icon(Icons.Rounded.Refresh, "刷新水电", tint = colors.textPrimary, modifier = Modifier.size(17.dp))
+                            Icon(DormIcons.Refresh, "刷新水电", tint = colors.textPrimary, modifier = Modifier.size(17.dp))
                         }
                     }
                 }
@@ -391,7 +379,7 @@ fun UtilitiesContent(
                     caption = "约可用 ${persisted.estimatedElectricityDays} 天",
                     fraction = (persisted.electricityKWh / 100.0).toFloat().coerceIn(0f, 1f),
                     tint = colors.electricYellow,
-                    icon = Icons.Rounded.Bolt,
+                    icon = DormIcons.Bolt,
                     modifier = Modifier.weight(1f)
                 )
                 DemoBalanceCard(
@@ -401,21 +389,19 @@ fun UtilitiesContent(
                     caption = "本月用水 3.2 t",
                     fraction = (persisted.waterBalance / 30.0).toFloat().coerceIn(0f, 1f),
                     tint = colors.waterBlue,
-                    icon = Icons.Rounded.WaterDrop,
+                    icon = DormIcons.WaterDrop,
                     modifier = Modifier.weight(1f)
                 )
             }
 
             val demoPoints = remember(persisted.electricityUsage) {
                 val zone = ZoneId.systemDefault()
-                val mdFmt = DateTimeFormatter.ofPattern("MM-dd", Locale.CHINA)
-                val wkFmt = DateTimeFormatter.ofPattern("EEE", Locale.CHINA)
                 persisted.electricityUsage.map { pt ->
                     val zdt = Instant.ofEpochMilli(pt.dateMillis).atZone(zone)
                     SWAEDailyUsage(
                         id = pt.id,
-                        dateText = zdt.format(mdFmt),
-                        weekday = zdt.format(wkFmt),
+                        dateText = zdt.format(DEMO_MD_FMT),
+                        weekday = zdt.format(DEMO_WK_FMT),
                         use = pt.kwh
                     )
                 }
@@ -454,7 +440,7 @@ private fun LiveMetersSection(detail: SWAERoomDetail) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Icon(Icons.Rounded.Speed, null, tint = colors.textSecondary, modifier = Modifier.size(26.dp))
+                Icon(DormIcons.Speed, null, tint = colors.textSecondary, modifier = Modifier.size(26.dp))
                 Text("暂无表计数据", color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 Text("可稍后刷新或切换其他宿舍", color = colors.textSecondary, fontSize = 12.sp)
             }
@@ -736,8 +722,8 @@ private fun UsageChartCard(
                     Text("暂无近 7 日用量", color = colors.textSecondary, fontSize = 12.sp)
                 }
             } else {
-                // 可交互平滑曲线图
-                Canvas(
+                // 可交互平滑曲线图（使用 drawWithCache 缓存曲线 Path、渐变画笔与虚线 Effect）
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(150.dp)
@@ -768,92 +754,94 @@ private fun UsageChartCard(
                                 }
                             }
                         }
-                ) {
-                    val padX = 12.dp.toPx()
-                    val padTop = 14.dp.toPx()
-                    val padBottom = 8.dp.toPx()
-                    val chartW = size.width - padX * 2
-                    val chartH = size.height - padTop - padBottom
+                        .drawWithCache {
+                            val padX = 12.dp.toPx()
+                            val padTop = 14.dp.toPx()
+                            val padBottom = 8.dp.toPx()
+                            val chartW = size.width - padX * 2
+                            val chartH = size.height - padTop - padBottom
 
-                    val coords = points.mapIndexed { i, pt ->
-                        val x = if (points.size == 1) padX + chartW / 2f else padX + (i.toFloat() / (points.size - 1)) * chartW
-                        val y = padTop + chartH * (1f - (pt.use / maxVal).toFloat().coerceIn(0f, 1f))
-                        Offset(x, y)
-                    }
+                            val coords = points.mapIndexed { i, pt ->
+                                val x = if (points.size == 1) padX + chartW / 2f else padX + (i.toFloat() / (points.size - 1)) * chartW
+                                val y = padTop + chartH * (1f - (pt.use / maxVal).toFloat().coerceIn(0f, 1f))
+                                Offset(x, y)
+                            }
 
-                    // 日均虚线
-                    if (avg > 0 && selectedIdx == null) {
-                        val avgY = padTop + chartH * (1f - (avg / maxVal).toFloat().coerceIn(0f, 1f))
-                        drawLine(
-                            color = colors.textTertiary.copy(alpha = 0.45f),
-                            start = Offset(padX, avgY),
-                            end = Offset(size.width - padX, avgY),
-                            strokeWidth = 1.dp.toPx(),
-                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 8f))
-                        )
-                    }
+                            val linePath = Path()
+                            val fillPath = Path()
+                            coords.forEachIndexed { idx, pt ->
+                                if (idx == 0) {
+                                    linePath.moveTo(pt.x, pt.y)
+                                    fillPath.moveTo(pt.x, size.height - padBottom)
+                                    fillPath.lineTo(pt.x, pt.y)
+                                } else {
+                                    val prev = coords[idx - 1]
+                                    val cx = (prev.x + pt.x) / 2f
+                                    linePath.cubicTo(cx, prev.y, cx, pt.y, pt.x, pt.y)
+                                    fillPath.cubicTo(cx, prev.y, cx, pt.y, pt.x, pt.y)
+                                }
+                            }
+                            fillPath.lineTo(coords.last().x, size.height - padBottom)
+                            fillPath.close()
 
-                    // 平滑曲线 + 面积填充
-                    val linePath = Path()
-                    val fillPath = Path()
-                    coords.forEachIndexed { idx, pt ->
-                        if (idx == 0) {
-                            linePath.moveTo(pt.x, pt.y)
-                            fillPath.moveTo(pt.x, size.height - padBottom)
-                            fillPath.lineTo(pt.x, pt.y)
-                        } else {
-                            val prev = coords[idx - 1]
-                            val cx = (prev.x + pt.x) / 2f
-                            linePath.cubicTo(cx, prev.y, cx, pt.y, pt.x, pt.y)
-                            fillPath.cubicTo(cx, prev.y, cx, pt.y, pt.x, pt.y)
-                        }
-                    }
-                    fillPath.lineTo(coords.last().x, size.height - padBottom)
-                    fillPath.close()
-
-                    drawPath(
-                        path = fillPath,
-                        brush = Brush.verticalGradient(
-                            colors = listOf(tint.copy(alpha = 0.30f), tint.copy(alpha = 0.01f)),
-                            startY = padTop,
-                            endY = size.height - padBottom
-                        )
-                    )
-                    drawPath(
-                        path = linePath,
-                        color = tint,
-                        style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round)
-                    )
-
-                    // 选中准线
-                    selectedIdx?.let { sIdx ->
-                        val sPt = coords[sIdx]
-                        drawLine(
-                            color = tint.copy(alpha = 0.6f),
-                            start = Offset(sPt.x, padTop),
-                            end = Offset(sPt.x, size.height - padBottom),
-                            strokeWidth = 1.2.dp.toPx(),
-                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f))
-                        )
-                    }
-
-                    // 数据点
-                    coords.forEachIndexed { idx, pt ->
-                        val isSel = selectedIdx == idx
-                        drawCircle(
-                            color = tint,
-                            radius = if (isSel) 5.5.dp.toPx() else 3.dp.toPx(),
-                            center = pt
-                        )
-                        if (isSel) {
-                            drawCircle(
-                                color = colors.surfaceElevated,
-                                radius = 2.5.dp.toPx(),
-                                center = pt
+                            val fillBrush = Brush.verticalGradient(
+                                colors = listOf(tint.copy(alpha = 0.30f), tint.copy(alpha = 0.01f)),
+                                startY = padTop,
+                                endY = size.height - padBottom
                             )
+                            val lineStroke = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round)
+                            val avgDash = PathEffect.dashPathEffect(floatArrayOf(8f, 8f))
+                            val guideDash = PathEffect.dashPathEffect(floatArrayOf(6f, 6f))
+                            val avgStrokeW = 1.dp.toPx()
+                            val guideStrokeW = 1.2.dp.toPx()
+                            val selRadius = 5.5.dp.toPx()
+                            val dotRadius = 3.dp.toPx()
+                            val innerRadius = 2.5.dp.toPx()
+                            val avgY = padTop + chartH * (1f - (avg / maxVal).toFloat().coerceIn(0f, 1f))
+
+                            onDrawBehind {
+                                if (avg > 0 && selectedIdx == null) {
+                                    drawLine(
+                                        color = colors.textTertiary.copy(alpha = 0.45f),
+                                        start = Offset(padX, avgY),
+                                        end = Offset(size.width - padX, avgY),
+                                        strokeWidth = avgStrokeW,
+                                        pathEffect = avgDash
+                                    )
+                                }
+
+                                drawPath(path = fillPath, brush = fillBrush)
+                                drawPath(path = linePath, color = tint, style = lineStroke)
+
+                                selectedIdx?.let { sIdx ->
+                                    val sPt = coords[sIdx]
+                                    drawLine(
+                                        color = tint.copy(alpha = 0.6f),
+                                        start = Offset(sPt.x, padTop),
+                                        end = Offset(sPt.x, size.height - padBottom),
+                                        strokeWidth = guideStrokeW,
+                                        pathEffect = guideDash
+                                    )
+                                }
+
+                                coords.forEachIndexed { idx, pt ->
+                                    val isSel = selectedIdx == idx
+                                    drawCircle(
+                                        color = tint,
+                                        radius = if (isSel) selRadius else dotRadius,
+                                        center = pt
+                                    )
+                                    if (isSel) {
+                                        drawCircle(
+                                            color = colors.surfaceElevated,
+                                            radius = innerRadius,
+                                            center = pt
+                                        )
+                                    }
+                                }
+                            }
                         }
-                    }
-                }
+                )
 
                 // X 轴日期标签
                 Row(
@@ -960,7 +948,7 @@ private fun RoomPickerPromptCard(onClick: () -> Unit) {
                 color = colors.electricYellow.copy(alpha = 0.15f)
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    Icon(Icons.Rounded.Bolt, null, tint = colors.electricYellow, modifier = Modifier.size(26.dp))
+                    Icon(DormIcons.Bolt, null, tint = colors.electricYellow, modifier = Modifier.size(26.dp))
                 }
             }
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -980,7 +968,7 @@ private fun RoomPickerPromptCard(onClick: () -> Unit) {
                 shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = colors.actionBlue)
             ) {
-                Icon(Icons.Rounded.Apartment, null, modifier = Modifier.size(16.dp))
+                Icon(DormIcons.Apartment, null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("选择宿舍房间", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             }
@@ -1006,7 +994,7 @@ private fun LowBalanceCard(detail: SWAERoomDetail, meter: SWAEMeterDetail, days:
                 color = colors.warningAmber.copy(alpha = 0.16f)
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    Icon(Icons.Rounded.WarningAmber, null, tint = colors.warningAmber, modifier = Modifier.size(20.dp))
+                    Icon(DormIcons.WarningAmber, null, tint = colors.warningAmber, modifier = Modifier.size(20.dp))
                 }
             }
             Column(modifier = Modifier.weight(1f)) {
@@ -1143,7 +1131,7 @@ fun ClimateControlScreen(
                         shape = RoundedCornerShape(18.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = colors.climateBlue)
                     ) {
-                        Icon(Icons.Rounded.AcUnit, null, modifier = Modifier.size(18.dp))
+                        Icon(DormIcons.AcUnit, null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("连接空调", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                     }
@@ -1190,7 +1178,7 @@ fun CampusCardScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Icon(Icons.Rounded.School, null, tint = Color.White.copy(alpha = 0.92f), modifier = Modifier.size(16.dp))
+                            Icon(DormIcons.School, null, tint = Color.White.copy(alpha = 0.92f), modifier = Modifier.size(16.dp))
                             Text("校园一卡通", color = Color.White.copy(alpha = 0.92f), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                         }
                         Surface(shape = CircleShape, color = Color.White.copy(alpha = 0.18f)) {
@@ -1223,7 +1211,7 @@ fun CampusCardScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(persisted.userName ?: "未登录", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        Icon(Icons.Rounded.Contactless, null, tint = Color.White.copy(alpha = 0.88f), modifier = Modifier.size(22.dp))
+                        Icon(DormIcons.Contactless, null, tint = Color.White.copy(alpha = 0.88f), modifier = Modifier.size(22.dp))
                     }
                 }
             }
@@ -1250,7 +1238,7 @@ fun SecondaryScreenScaffold(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = colors.textPrimary)
+                Icon(DormIcons.ArrowBack, contentDescription = "返回", tint = colors.textPrimary)
             }
             Text(
                 text = title,
@@ -1281,10 +1269,10 @@ private fun SWAEMeterKind.tintColor(): Color {
 }
 
 private fun SWAEMeterKind.iconVector(): ImageVector = when (this) {
-    SWAEMeterKind.ELECTRICITY -> Icons.Rounded.Bolt
-    SWAEMeterKind.COLD_WATER, SWAEMeterKind.HOT_WATER -> Icons.Rounded.WaterDrop
-    SWAEMeterKind.AIR_CONDITIONER -> Icons.Rounded.AcUnit
-    SWAEMeterKind.OTHER -> Icons.Rounded.Speed
+    SWAEMeterKind.ELECTRICITY -> DormIcons.Bolt
+    SWAEMeterKind.COLD_WATER, SWAEMeterKind.HOT_WATER -> DormIcons.WaterDrop
+    SWAEMeterKind.AIR_CONDITIONER -> DormIcons.AcUnit
+    SWAEMeterKind.OTHER -> DormIcons.Speed
 }
 
 private fun formatPrice(value: Double): String {

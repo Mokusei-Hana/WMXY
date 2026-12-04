@@ -9,8 +9,8 @@
 import SwiftUI
 
 struct RoomPickerSheetView: View {
-    @EnvironmentObject private var store: DormStore
-    @EnvironmentObject private var model: DormAppModel
+    @Environment(DormStore.self) private var store
+    @Environment(DormAppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
     @State private var zones: [SWAEZone] = []
@@ -27,38 +27,35 @@ struct RoomPickerSheetView: View {
     @State private var queryingRoomID: Int?
     @State private var errorMessage: String?
     @State private var didLoad = false
+    @State private var cascadeTask: Task<Void, Never>?
 
     var body: some View {
-        ZStack {
-            AmbientBackgroundView(state: model.doorState)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    header
-                    zoneStep
-                    if selectedZone != nil {
-                        buildingStep
-                    }
-                    if selectedBuilding != nil {
-                        floorStep
-                    }
-                    if selectedFloor != nil {
-                        roomStep
-                    }
-                    if let errorMessage {
-                        errorBanner(errorMessage)
-                    }
-                    if let queryingRoomID,
-                       let room = rooms.first(where: { $0.id == queryingRoomID }) {
-                        queryingBanner(room)
-                    }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                header
+                zoneStep
+                if selectedZone != nil {
+                    buildingStep
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 14)
-                .padding(.bottom, 30)
+                if selectedBuilding != nil {
+                    floorStep
+                }
+                if selectedFloor != nil {
+                    roomStep
+                }
+                if let errorMessage {
+                    errorBanner(errorMessage)
+                }
+                if let queryingRoomID,
+                   let room = rooms.first(where: { $0.id == queryingRoomID }) {
+                    queryingBanner(room)
+                }
             }
-            .scrollIndicators(.hidden)
+            .padding(.horizontal, 20)
+            .padding(.top, 14)
+            .padding(.bottom, 30)
         }
+        .scrollIndicators(.hidden)
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .presentationCornerRadius(32)
@@ -68,6 +65,10 @@ struct RoomPickerSheetView: View {
             guard !didLoad else { return }
             didLoad = true
             await loadZones()
+        }
+        .onDisappear {
+            cascadeTask?.cancel()
+            cascadeTask = nil
         }
     }
 
@@ -356,6 +357,7 @@ struct RoomPickerSheetView: View {
 
     private func selectZone(_ zone: SWAEZone) {
         Haptics.impact(.light)
+        cascadeTask?.cancel()
         selectedZone = zone
         selectedBuilding = nil
         selectedFloor = nil
@@ -366,21 +368,23 @@ struct RoomPickerSheetView: View {
 
         let zoneID = zone.id
         loadingStep = 2
-        Task { @MainActor in
-            defer { loadingStep = nil }
+        cascadeTask = Task { @MainActor in
             do {
                 let result = try await model.loadBuildings(zone: zone)
-                guard selectedZone?.id == zoneID else { return }
+                guard !Task.isCancelled, selectedZone?.id == zoneID else { return }
                 buildings = result
+                loadingStep = nil
             } catch {
-                guard selectedZone?.id == zoneID else { return }
+                guard !Task.isCancelled, selectedZone?.id == zoneID else { return }
                 errorMessage = message(for: error)
+                loadingStep = nil
             }
         }
     }
 
     private func selectBuilding(_ building: SWAEBuilding) {
         Haptics.impact(.light)
+        cascadeTask?.cancel()
         selectedBuilding = building
         selectedFloor = nil
         floors = []
@@ -389,36 +393,39 @@ struct RoomPickerSheetView: View {
 
         let buildID = building.id
         loadingStep = 3
-        Task { @MainActor in
-            defer { loadingStep = nil }
+        cascadeTask = Task { @MainActor in
             do {
                 let result = try await model.loadFloors(building: building)
-                guard selectedBuilding?.id == buildID else { return }
+                guard !Task.isCancelled, selectedBuilding?.id == buildID else { return }
                 floors = result
+                loadingStep = nil
             } catch {
-                guard selectedBuilding?.id == buildID else { return }
+                guard !Task.isCancelled, selectedBuilding?.id == buildID else { return }
                 errorMessage = message(for: error)
+                loadingStep = nil
             }
         }
     }
 
     private func selectFloor(_ floor: SWAEFloor) {
         Haptics.impact(.light)
+        cascadeTask?.cancel()
         selectedFloor = floor
         rooms = []
         errorMessage = nil
 
         let floorID = floor.id
         loadingStep = 4
-        Task { @MainActor in
-            defer { loadingStep = nil }
+        cascadeTask = Task { @MainActor in
             do {
                 let result = try await model.loadRooms(floor: floor)
-                guard selectedFloor?.id == floorID else { return }
+                guard !Task.isCancelled, selectedFloor?.id == floorID else { return }
                 rooms = result
+                loadingStep = nil
             } catch {
-                guard selectedFloor?.id == floorID else { return }
+                guard !Task.isCancelled, selectedFloor?.id == floorID else { return }
                 errorMessage = message(for: error)
+                loadingStep = nil
             }
         }
     }

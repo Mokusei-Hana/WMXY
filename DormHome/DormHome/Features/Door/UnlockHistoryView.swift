@@ -8,30 +8,29 @@
 import SwiftUI
 
 struct UnlockHistoryView: View {
-    @EnvironmentObject private var store: DormStore
-    @EnvironmentObject private var model: DormAppModel
+    @Environment(DormStore.self) private var store
+    @Environment(DormAppModel.self) private var model
 
     @State private var showClearConfirm = false
 
     private var groups: [(day: Date, records: [UnlockRecord])] {
         let calendar = Calendar.current
+        // store.history 写入即保序（严格降序），组内无需二次排序。
         let grouped = Dictionary(grouping: store.history) { calendar.startOfDay(for: $0.date) }
         return grouped.keys
             .sorted(by: >)
             .map { day in
-                (day, (grouped[day] ?? []).sorted { $0.date > $1.date })
+                (day, grouped[day] ?? [])
             }
     }
 
     var body: some View {
-        ZStack {
-            AmbientBackgroundView(state: model.doorState)
-
+        Group {
             if store.history.isEmpty {
                 emptyState
             } else {
                 ScrollView {
-                    VStack(spacing: AppTheme.moduleSpacing) {
+                    LazyVStack(spacing: AppTheme.moduleSpacing) {
                         summaryCard
                         ForEach(groups, id: \.day) { group in
                             daySection(group.day, records: group.records)
@@ -45,6 +44,8 @@ struct UnlockHistoryView: View {
                 .scrollEdgeEffectStyle(.soft, for: .top)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .containerBackground(.clear, for: .navigation)
         .navigationTitle("开门记录")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
@@ -122,10 +123,7 @@ struct UnlockHistoryView: View {
 
     private var lastActivityShort: String {
         guard let date = store.history.first?.date else { return "—" }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.unitsStyle = .short
-        return formatter.localizedString(for: date, relativeTo: Date())
+        return DormFormatters.relativeShort.localizedString(for: date, relativeTo: Date())
     }
 
     // MARK: - 分组
@@ -143,7 +141,7 @@ struct UnlockHistoryView: View {
             }
             .padding(.horizontal, 4)
 
-            VStack(spacing: 0) {
+            LazyVStack(spacing: 0) {
                 ForEach(Array(records.enumerated()), id: \.element.id) { index, record in
                     HistoryRow(record: record)
                         .contextMenu {
@@ -170,10 +168,7 @@ struct UnlockHistoryView: View {
         let calendar = Calendar.current
         if calendar.isDateInToday(date) { return "今天" }
         if calendar.isDateInYesterday(date) { return "昨天" }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "M月d日 EEEE"
-        return formatter.string(from: date)
+        return DormFormatters.monthDayWeekday.string(from: date)
     }
 
     // MARK: - 空状态
@@ -258,9 +253,6 @@ private struct HistoryRow: View {
     }
 
     private var timeText: String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "HH:mm"
-        return formatter.string(from: record.date)
+        DormFormatters.hourMinute.string(from: record.date)
     }
 }

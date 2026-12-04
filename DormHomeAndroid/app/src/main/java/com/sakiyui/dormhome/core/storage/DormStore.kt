@@ -9,9 +9,16 @@ import com.sakiyui.dormhome.core.network.SWAERoomDetail
 import com.sakiyui.dormhome.core.network.SWAERoomSummary
 import com.sakiyui.dormhome.core.network.UnlockRecord
 import com.sakiyui.dormhome.core.network.WMXYLoginResult
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.updateAndGet
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -85,9 +92,10 @@ data class PersistedState(
             else -> "未登录"
         }
 
-    val visibleHistory: List<UnlockRecord>
-        get() = (if (isDemoMode) history else history.filter { !it.isDemo })
+    val visibleHistory: List<UnlockRecord> by lazy(LazyThreadSafetyMode.NONE) {
+        (if (isDemoMode) history else history.filter { !it.isDemo })
             .sortedByDescending { it.timestampMillis }
+    }
 
     val historyThisWeekCount: Int
         get() {
@@ -118,11 +126,7 @@ data class PersistedState(
             val zone = ZoneId.systemDefault()
             val dt = Instant.ofEpochMilli(ts).atZone(zone)
             val today = LocalDate.now(zone)
-            val fmt = if (dt.toLocalDate() == today) {
-                DateTimeFormatter.ofPattern("HH:mm")
-            } else {
-                DateTimeFormatter.ofPattern("M月d日 HH:mm")
-            }
+            val fmt = if (dt.toLocalDate() == today) TODAY_TIME_FMT else MONTH_DAY_TIME_FMT
             return "更新于 ${dt.format(fmt)}"
         }
 
@@ -133,6 +137,9 @@ data class PersistedState(
     }
 
     companion object {
+        private val TODAY_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+        private val MONTH_DAY_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("M月d日 HH:mm")
+
         fun fresh(): PersistedState {
             val zone = ZoneId.systemDefault()
             val today = LocalDate.now(zone)
@@ -157,11 +164,15 @@ class DormStore(context: Context) {
     companion object {
         private const val PREFS_NAME = "dormhome.store.v1"
         private const val KEY_STATE = "dormhome.state.v1"
+        private const val PERSIST_DEBOUNCE_MS = 250L
     }
 
     val vault = CredentialVault(context)
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val persistLock = Any()
+    private var persistJob: Job? = null
 
     private val _state: MutableStateFlow<PersistedState>
     val state: StateFlow<PersistedState> get() = _state.asStateFlow()
@@ -170,32 +181,52 @@ class DormStore(context: Context) {
         val raw = prefs.getString(KEY_STATE, null)
         var loaded = raw?.let {
             runCatching { json.decodeFromString<PersistedState>(it) }.getOrNull()
-        } ?: PersistedState.fresh()
-
+        }
+        var dirty = false
+        if (loaded == null) {
+            loaded = PersistedState.fresh()
+            dirty = true
+        }
         if (loaded.deviceId.isEmpty()) {
             loaded = loaded.copy(deviceId = "wx-door-${System.currentTimeMillis() / 1000}")
+            dirty = true
         }
         if (loaded.autoRelockSeconds < 10) {
             loaded = loaded.copy(autoRelockSeconds = 30)
+            dirty = true
         }
         if (loaded.isLoggedIn || !loaded.demoModeEnabled) {
-            loaded = loaded.copy(history = loaded.history.filter { !it.isDemo })
+            val cleaned = loaded.history.filter { !it.isDemo }
+            if (cleaned.size != loaded.history.size) {
+                loaded = loaded.copy(history = cleaned)
+                dirty = true
+            }
         }
         _state = MutableStateFlow(loaded)
-        persist(loaded)
+        if (dirty) {
+            schedulePersist(loaded)
+        }
     }
 
     val current: PersistedState get() = _state.value
 
-    private fun update(transform: (PersistedState) -> PersistedState) {
-        val next = transform(_state.value)
-        _state.value = next
-        persist(next)
+    private fun update(immediate: Boolean = false, transform: (PersistedState) -> PersistedState) {
+        val next = _state.updateAndGet(transform)
+        schedulePersist(next, immediate = immediate)
     }
 
-    private fun persist(value: PersistedState) {
-        runCatching {
-            prefs.edit().putString(KEY_STATE, json.encodeToString(value)).apply()
+    private fun schedulePersist(value: PersistedState, immediate: Boolean = false) {
+        synchronized(persistLock) {
+            persistJob?.cancel()
+            persistJob = ioScope.launch {
+                if (!immediate) {
+                    delay(PERSIST_DEBOUNCE_MS)
+                }
+                runCatching {
+                    val encoded = json.encodeToString(value)
+                    prefs.edit().putString(KEY_STATE, encoded).apply()
+                }
+            }
         }
     }
 
@@ -213,15 +244,24 @@ class DormStore(context: Context) {
     }
 
     fun setRememberCredentials(enabled: Boolean) {
-        if (!enabled) vault.clear()
+        if (!enabled) {
+            ioScope.launch { vault.clear() }
+        }
         update { it.copy(rememberCredentials = enabled) }
     }
 
-    fun applyLogin(result: WMXYLoginResult) {
+    fun applyLogin(result: WMXYLoginResult, preserveDevicesIfEmpty: Boolean = false) {
         if (!result.loginToken.isNullOrEmpty() && !result.userId.isNullOrEmpty()) {
-            vault.saveToken(result.phone, result.userId, result.loginToken)
+            ioScope.launch {
+                vault.saveToken(result.phone, result.userId, result.loginToken)
+            }
         }
-        update { cur ->
+        update(immediate = true) { cur ->
+            val nextDevices = if (preserveDevicesIfEmpty && result.devices.isEmpty() && cur.devices.isNotEmpty()) {
+                cur.devices
+            } else {
+                result.devices
+            }
             cur.copy(
                 sessionId = result.sessionId,
                 sessionTimestampMillis = result.loginTimestampMillis,
@@ -230,7 +270,7 @@ class DormStore(context: Context) {
                 phone = result.phone,
                 isLoggedIn = true,
                 demoModeEnabled = false,
-                devices = result.devices,
+                devices = nextDevices,
                 history = cur.history.filter { !it.isDemo }
             )
         }
@@ -306,9 +346,11 @@ class DormStore(context: Context) {
     }
 
     fun signOut() {
-        vault.clear()
-        vault.clearToken()
-        update { cur ->
+        ioScope.launch {
+            vault.clear()
+            vault.clearToken()
+        }
+        update(immediate = true) { cur ->
             cur.copy(
                 isLoggedIn = false,
                 demoModeEnabled = false,

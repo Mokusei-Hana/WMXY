@@ -10,20 +10,20 @@ import SwiftUI
 @main
 struct DormHomeApp: App {
     @Environment(\.scenePhase) private var scenePhase
-    @StateObject private var store: DormStore
-    @StateObject private var model: DormAppModel
+    @State private var store: DormStore
+    @State private var model: DormAppModel
 
     init() {
         let store = DormStore()
-        _store = StateObject(wrappedValue: store)
-        _model = StateObject(wrappedValue: DormAppModel(store: store))
+        _store = State(initialValue: store)
+        _model = State(initialValue: DormAppModel(store: store))
     }
 
     var body: some Scene {
         WindowGroup {
             MainTabView()
-                .environmentObject(store)
-                .environmentObject(model)
+                .environment(store)
+                .environment(model)
                 .preferredColorScheme(store.themeMode.colorScheme)
                 .tint(AppTheme.actionBlue)
                 .onChange(of: scenePhase) { _, newPhase in

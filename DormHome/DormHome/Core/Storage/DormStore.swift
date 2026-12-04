@@ -7,8 +7,65 @@
 //
 
 import Foundation
+import Observation
 import Security
 import SwiftUI
+
+// MARK: - 静态 Formatter 与日历复用（主线程安全）
+
+@MainActor
+enum DormFormatters {
+    static let zhLocale = Locale(identifier: "zh_CN")
+
+    static let monthDayTime: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = zhLocale
+        formatter.dateFormat = "M月d日 HH:mm"
+        return formatter
+    }()
+
+    static let hourMinute: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = zhLocale
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
+    static let monthDayWeekday: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = zhLocale
+        formatter.dateFormat = "M月d日 EEEE"
+        return formatter
+    }()
+
+    static let monthDayDash: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = zhLocale
+        formatter.dateFormat = "MM-dd"
+        return formatter
+    }()
+
+    static let shortWeekday: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = zhLocale
+        formatter.dateFormat = "EEE"
+        return formatter
+    }()
+
+    static let relativeShort: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = zhLocale
+        formatter.unitsStyle = .short
+        return formatter
+    }()
+
+    static let weekCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = zhLocale
+        calendar.firstWeekday = 2
+        return calendar
+    }()
+}
 
 // MARK: - Keychain 凭证
 
@@ -166,6 +223,8 @@ struct PersistedState: Codable {
     var selectedRoomName: String?
     var roomDetail: SWAERoomDetail?
     var lastUtilitySyncDate: Date?
+    var utilityConfig: SWAEConfig?
+    var utilityConfigUpdatedAt: Date?
     var demoModeEnabled: Bool?
 
     static func fresh() -> PersistedState {
@@ -204,6 +263,8 @@ struct PersistedState: Codable {
             selectedRoomName: nil,
             roomDetail: nil,
             lastUtilitySyncDate: nil,
+            utilityConfig: nil,
+            utilityConfigUpdatedAt: nil,
             demoModeEnabled: false
         )
     }
@@ -211,46 +272,79 @@ struct PersistedState: Codable {
 
 // MARK: - Store
 
+@Observable
 @MainActor
-final class DormStore: ObservableObject {
+final class DormStore {
 
-    @Published private(set) var state: PersistedState
+    private(set) var state: PersistedState
+    /// 内存缓存 Keychain 标志位，避免在 SwiftUI body 渲染期同步执行 SecItemCopyMatching IPC。
+    private(set) var hasSavedPassword: Bool = false
+    private(set) var hasSavedAutoLoginToken: Bool = false
+    /// 缓存已过滤且按时间降序排列的历史记录，避免热路径反复 filter + sorted。
+    private(set) var visibleHistory: [UnlockRecord] = []
 
     private let defaults: UserDefaults
     private let stateKey = "dormhome.state.v1"
-    private let encoder: JSONEncoder
-    private let decoder: JSONDecoder
+    private let persistQueue = DispatchQueue(
+        label: "com.sakiyui.dormhome.store.persist",
+        qos: .utility
+    )
+    @ObservationIgnored private var persistWorkItem: DispatchWorkItem?
+    private let persistEncoder: JSONEncoder
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
+        self.persistEncoder = encoder
+
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        self.encoder = encoder
-        self.decoder = decoder
+
+        var needsPersist = false
+        let existingKeychainDeviceId = CredentialVault.loadDeviceId()
 
         if let data = defaults.data(forKey: stateKey),
            let decoded = try? decoder.decode(PersistedState.self, from: data) {
             self.state = decoded
         } else {
-            self.state = PersistedState.fresh()
-            if let persistedDeviceId = CredentialVault.loadDeviceId() {
-                self.state.deviceId = persistedDeviceId
+            var fresh = PersistedState.fresh()
+            if let existingKeychainDeviceId, !existingKeychainDeviceId.isEmpty {
+                fresh.deviceId = existingKeychainDeviceId
             }
+            self.state = fresh
+            needsPersist = true
         }
 
         if state.deviceId.isEmpty {
-            state.deviceId = CredentialVault.loadDeviceId() ?? "wx-door-\(Int(Date().timeIntervalSince1970))"
+            state.deviceId = existingKeychainDeviceId ?? "wx-door-\(Int(Date().timeIntervalSince1970))"
+            needsPersist = true
         }
-        CredentialVault.saveDeviceId(state.deviceId)
+        if existingKeychainDeviceId != state.deviceId {
+            CredentialVault.saveDeviceId(state.deviceId)
+        }
         if state.autoRelockSeconds < 10 {
             state.autoRelockSeconds = 30
+            needsPersist = true
         }
         if state.isLoggedIn || !(state.demoModeEnabled ?? false) {
+            let before = state.history.count
             state.history.removeAll { $0.isDemo }
+            if state.history.count != before {
+                needsPersist = true
+            }
         }
-        persistence()
+        if !Self.isDescendingByDate(state.history) {
+            state.history.sort { $0.date > $1.date }
+            needsPersist = true
+        }
+
+        rebuildVisibleHistory()
+        refreshCredentialFlags()
+
+        if needsPersist {
+            schedulePersistence()
+        }
     }
 
     // MARK: 账户与门锁
@@ -265,17 +359,24 @@ final class DormStore: ObservableObject {
     var sessionTimestamp: Date? { state.sessionTimestamp }
     var rememberCredentials: Bool { state.rememberCredentials }
 
-    var hasSavedPassword: Bool {
-        guard state.rememberCredentials,
-              let phone = state.phone, !phone.isEmpty,
-              let saved = CredentialVault.load() else { return false }
-        return saved.phone == phone && !saved.password.isEmpty
-    }
+    func refreshCredentialFlags() {
+        let currentPhone = state.phone
+        if state.rememberCredentials,
+           let currentPhone, !currentPhone.isEmpty,
+           let saved = CredentialVault.load() {
+            hasSavedPassword = saved.phone == currentPhone && !saved.password.isEmpty
+        } else {
+            hasSavedPassword = false
+        }
 
-    var hasSavedAutoLoginToken: Bool {
-        guard let phone = state.phone, !phone.isEmpty,
-              let saved = CredentialVault.loadToken() else { return false }
-        return saved.phone == phone && !saved.token.isEmpty && !saved.userId.isEmpty
+        if let currentPhone, !currentPhone.isEmpty,
+           let savedToken = CredentialVault.loadToken() {
+            hasSavedAutoLoginToken = savedToken.phone == currentPhone
+                && !savedToken.token.isEmpty
+                && !savedToken.userId.isEmpty
+        } else {
+            hasSavedAutoLoginToken = false
+        }
     }
 
     /// 真实账号使用已授权门锁；演示模式提供 1 把模拟门锁；未登录且非演示模式为空。
@@ -305,10 +406,7 @@ final class DormStore: ObservableObject {
 
     var sessionAgeText: String {
         guard let timestamp = state.sessionTimestamp else { return "未登录" }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.unitsStyle = .short
-        return formatter.localizedString(for: timestamp, relativeTo: Date())
+        return DormFormatters.relativeShort.localizedString(for: timestamp, relativeTo: Date())
     }
 
     var sessionStatusText: String {
@@ -317,38 +415,33 @@ final class DormStore: ObservableObject {
         return "未登录"
     }
 
-    var history: [UnlockRecord] {
-        let filtered = isDemoMode ? state.history : state.history.filter { !$0.isDemo }
-        return filtered.sorted { $0.date > $1.date }
-    }
+    var history: [UnlockRecord] { visibleHistory }
 
     var historyThisWeekCount: Int {
-        guard let week = weekCalendar.dateInterval(of: .weekOfYear, for: Date()) else { return history.count }
-        return history.filter { week.contains($0.date) }.count
+        guard let week = DormFormatters.weekCalendar.dateInterval(of: .weekOfYear, for: Date()) else {
+            return visibleHistory.count
+        }
+        return visibleHistory.reduce(0) { count, item in
+            week.contains(item.date) ? count + 1 : count
+        }
     }
 
     var unlockThisWeekCount: Int {
-        guard let week = weekCalendar.dateInterval(of: .weekOfYear, for: Date()) else { return 0 }
-        return history.filter { week.contains($0.date) && $0.action == .unlock }.count
-    }
-
-    private var weekCalendar: Calendar {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.locale = Locale(identifier: "zh_CN")
-        calendar.firstWeekday = 2
-        return calendar
+        guard let week = DormFormatters.weekCalendar.dateInterval(of: .weekOfYear, for: Date()) else {
+            return 0
+        }
+        return visibleHistory.reduce(0) { count, item in
+            (item.action == .unlock && week.contains(item.date)) ? count + 1 : count
+        }
     }
 
     var lastUnlock: UnlockRecord? {
-        history.first(where: { $0.action == .unlock })
+        visibleHistory.first(where: { $0.action == .unlock })
     }
 
     var lastActivityText: String {
-        guard let record = history.first else { return "还没有操作记录" }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "M月d日 HH:mm"
-        return "\(formatter.string(from: record.date)) · \(record.detail)"
+        guard let record = visibleHistory.first else { return "还没有操作记录" }
+        return "\(DormFormatters.monthDayTime.string(from: record.date)) · \(record.detail)"
     }
 
     // MARK: 外观与模块
@@ -357,7 +450,7 @@ final class DormStore: ObservableObject {
 
     func setThemeMode(_ mode: ThemeMode) {
         state.themeMode = mode
-        persistence()
+        schedulePersistence()
     }
 
     var enabledModuleIDs: [String] { state.enabledModuleIDs }
@@ -370,14 +463,14 @@ final class DormStore: ObservableObject {
         var ids = Set(state.enabledModuleIDs)
         if enabled { ids.insert(id) } else { ids.remove(id) }
         state.enabledModuleIDs = ModuleRegistry.all.map(\.id).filter { ids.contains($0) }
-        persistence()
+        schedulePersistence()
     }
 
     var autoRelockSeconds: Int { state.autoRelockSeconds }
 
     func setAutoRelockSeconds(_ seconds: Int) {
         state.autoRelockSeconds = min(60, max(10, seconds))
-        persistence()
+        schedulePersistence()
     }
 
     // MARK: 水电 / 一卡通
@@ -406,6 +499,8 @@ final class DormStore: ObservableObject {
     var selectedRoomName: String? { state.selectedRoomName }
     var roomDetail: SWAERoomDetail? { state.roomDetail }
     var lastUtilitySyncDate: Date? { state.lastUtilitySyncDate }
+    var utilityConfig: SWAEConfig? { state.utilityConfig }
+    var utilityConfigUpdatedAt: Date? { state.utilityConfigUpdatedAt }
     var hasLiveUtilities: Bool { state.roomDetail != nil }
 
     var selectedRoomSummary: SWAERoomSummary? {
@@ -421,9 +516,9 @@ final class DormStore: ObservableObject {
 
     var lastUtilitySyncText: String {
         guard let date = state.lastUtilitySyncDate else { return "暂未更新" }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = Calendar.current.isDateInToday(date) ? "HH:mm" : "M月d日 HH:mm"
+        let formatter = Calendar.current.isDateInToday(date)
+            ? DormFormatters.hourMinute
+            : DormFormatters.monthDayTime
         return "更新于 \(formatter.string(from: date))"
     }
 
@@ -454,7 +549,7 @@ final class DormStore: ObservableObject {
         if rooms.isEmpty, state.selectedRoomVerify == nil {
             state.roomDetail = nil
         }
-        persistence()
+        schedulePersistence()
     }
 
     func selectUtilityRoom(_ room: SWAERoomSummary) {
@@ -465,14 +560,14 @@ final class DormStore: ObservableObject {
         if let rooms = state.boundRooms, !rooms.contains(where: { $0.roomVerify == room.roomVerify }) {
             state.boundRooms = rooms + [room]
         }
-        persistence()
+        schedulePersistence()
     }
 
     func selectUtilityRoom(roomVerify: String, name: String) {
         state.selectedRoomVerify = roomVerify
         state.selectedRoomName = name
         state.roomDetail = nil
-        persistence()
+        schedulePersistence()
     }
 
     func applyRoomDetail(_ detail: SWAERoomDetail) {
@@ -484,12 +579,18 @@ final class DormStore: ObservableObject {
             state.selectedRoomName = detail.roomFullName
         }
         state.lastUtilitySyncDate = detail.updatedAt
-        persistence()
+        schedulePersistence()
+    }
+
+    func applyUtilityConfig(_ config: SWAEConfig, at date: Date = Date()) {
+        state.utilityConfig = config
+        state.utilityConfigUpdatedAt = date
+        schedulePersistence()
     }
 
     func markUtilitySynced(at date: Date = Date()) {
         state.lastUtilitySyncDate = date
-        persistence()
+        schedulePersistence()
     }
 
     func clearUtilityData() {
@@ -498,12 +599,14 @@ final class DormStore: ObservableObject {
         state.selectedRoomName = nil
         state.roomDetail = nil
         state.lastUtilitySyncDate = nil
-        persistence()
+        state.utilityConfig = nil
+        state.utilityConfigUpdatedAt = nil
+        schedulePersistence()
     }
 
     // MARK: 登录状态
 
-    func applyLogin(_ result: WMXYLoginResult) {
+    func applyLogin(_ result: WMXYLoginResult, preserveExistingDevices: Bool = false) {
         state.sessionId = result.sessionId
         state.sessionTimestamp = result.loginDate
         state.outid = result.outid
@@ -511,38 +614,45 @@ final class DormStore: ObservableObject {
         state.phone = result.phone
         state.isLoggedIn = true
         state.demoModeEnabled = false
-        state.devices = result.devices
+        if !(preserveExistingDevices && result.devices.isEmpty) {
+            state.devices = result.devices
+        }
         state.history.removeAll { $0.isDemo }
         if let token = result.loginToken, !token.isEmpty,
            let userId = result.userId, !userId.isEmpty {
             CredentialVault.saveToken(phone: result.phone, userId: userId, token: token)
         }
-        persistence()
+        rebuildVisibleHistory()
+        refreshCredentialFlags()
+        schedulePersistence(immediate: true)
     }
 
     func setDemoMode(_ enabled: Bool) {
         guard !state.isLoggedIn else {
             state.demoModeEnabled = false
             state.history.removeAll { $0.isDemo }
-            persistence()
+            rebuildVisibleHistory()
+            schedulePersistence()
             return
         }
         state.demoModeEnabled = enabled
         if !enabled {
             state.history.removeAll { $0.isDemo }
         }
-        persistence()
+        rebuildVisibleHistory()
+        schedulePersistence()
     }
 
     func clearDemoHistory() {
         state.history.removeAll { $0.isDemo }
-        persistence()
+        rebuildVisibleHistory()
+        schedulePersistence()
     }
 
     func updateDevices(_ devices: [DoorDevice]) {
         guard isLoggedIn else { return }
         state.devices = devices
-        persistence()
+        schedulePersistence()
     }
 
     func setRememberCredentials(_ enabled: Bool) {
@@ -550,7 +660,8 @@ final class DormStore: ObservableObject {
         if !enabled {
             CredentialVault.clear()
         }
-        persistence()
+        refreshCredentialFlags()
+        schedulePersistence()
     }
 
     @discardableResult
@@ -560,8 +671,8 @@ final class DormStore: ObservableObject {
         }
         CredentialVault.save(phone: phone, password: password)
         state.rememberCredentials = true
-        persistence()
-        objectWillChange.send()
+        refreshCredentialFlags()
+        schedulePersistence(immediate: true)
         return true
     }
 
@@ -579,36 +690,75 @@ final class DormStore: ObservableObject {
         state.selectedRoomName = nil
         state.roomDetail = nil
         state.lastUtilitySyncDate = nil
+        state.utilityConfig = nil
+        state.utilityConfigUpdatedAt = nil
         state.history.removeAll { $0.isDemo }
         CredentialVault.clear()
         CredentialVault.clearToken()
-        persistence()
+        rebuildVisibleHistory()
+        refreshCredentialFlags()
+        schedulePersistence(immediate: true)
     }
 
     // MARK: 历史记录
 
     func record(_ record: UnlockRecord) {
-        state.history.insert(record, at: 0)
+        if let first = state.history.first, record.date < first.date {
+            state.history.append(record)
+            state.history.sort { $0.date > $1.date }
+        } else {
+            state.history.insert(record, at: 0)
+        }
         if state.history.count > 120 {
             state.history = Array(state.history.prefix(120))
         }
-        persistence()
+        rebuildVisibleHistory()
+        schedulePersistence()
     }
 
     func clearHistory() {
         state.history.removeAll()
-        persistence()
+        rebuildVisibleHistory()
+        schedulePersistence(immediate: true)
     }
 
     func deleteHistory(_ record: UnlockRecord) {
         state.history.removeAll { $0.id == record.id }
-        persistence()
+        rebuildVisibleHistory()
+        schedulePersistence()
     }
 
-    // MARK: 持久化
+    private func rebuildVisibleHistory() {
+        visibleHistory = isDemoMode ? state.history : state.history.filter { !$0.isDemo }
+    }
 
-    private func persistence() {
-        guard let data = try? encoder.encode(state) else { return }
-        defaults.set(data, forKey: stateKey)
+    private static func isDescendingByDate(_ records: [UnlockRecord]) -> Bool {
+        guard records.count > 1 else { return true }
+        for index in 1..<records.count where records[index - 1].date < records[index].date {
+            return false
+        }
+        return true
+    }
+
+    // MARK: 后台队列防抖异步持久化
+
+    private func schedulePersistence(immediate: Bool = false) {
+        persistWorkItem?.cancel()
+        let snapshot = state
+        let defaults = self.defaults
+        let key = self.stateKey
+        let encoder = self.persistEncoder
+
+        let workItem = DispatchWorkItem {
+            guard let data = try? encoder.encode(snapshot) else { return }
+            defaults.set(data, forKey: key)
+        }
+        persistWorkItem = workItem
+
+        if immediate {
+            persistQueue.async(execute: workItem)
+        } else {
+            persistQueue.asyncAfter(deadline: .now() + 0.25, execute: workItem)
+        }
     }
 }

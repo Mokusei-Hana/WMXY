@@ -20,17 +20,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DoorFront
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Key
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.PhoneAndroid
-import androidx.compose.material.icons.rounded.Sms
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
-import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -49,10 +38,8 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,12 +52,11 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.sakiyui.dormhome.core.storage.PersistedState
 import com.sakiyui.dormhome.core.viewmodel.DormAppViewModel
-import com.sakiyui.dormhome.core.viewmodel.ToastStyle
+import com.sakiyui.dormhome.ui.icons.DormIcons
 import com.sakiyui.dormhome.ui.theme.DormTheme
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 private enum class LoginMode(val title: String) {
     PASSWORD("账号密码"),
@@ -85,19 +71,15 @@ fun LoginSheet(
     onDismiss: () -> Unit
 ) {
     val colors = DormTheme.colors
-    val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val loginState by viewModel.loginAction.collectAsStateWithLifecycle()
 
     var mode by remember { mutableStateOf(LoginMode.PASSWORD) }
-    var phone by remember { mutableStateOf(persisted.phone ?: viewModel.store.vault.load()?.phone ?: "") }
+    var phone by remember { mutableStateOf(persisted.phone ?: "") }
     var password by remember { mutableStateOf("") }
     var smsCode by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
-    var isSubmitting by remember { mutableStateOf(false) }
-    var isSendingCode by remember { mutableStateOf(false) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
-    var countdown by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(Unit) {
         val incoming = viewModel.consumeLoginNotice()
@@ -105,14 +87,18 @@ fun LoginSheet(
             notice = incoming
             if (incoming.contains("新设备")) mode = LoginMode.SMS
         }
-    }
-
-    LaunchedEffect(countdown) {
-        if (countdown > 0) {
-            delay(1000)
-            countdown -= 1
+        if (phone.isEmpty()) {
+            val saved = viewModel.loadSavedPhoneAsync()
+            if (!saved.isNullOrEmpty() && phone.isEmpty()) {
+                phone = saved
+            }
         }
     }
+
+    val isSubmitting = loginState.isSubmitting
+    val isSendingCode = loginState.isSendingCode
+    val countdown = loginState.smsCooldownSeconds
+    val errorMessage = loginState.errorMessage
 
     val isPhoneValid = phone.length == 11 && phone.all { it.isDigit() } && phone.startsWith("1")
     val canSendCode = isPhoneValid && !isSendingCode && countdown == 0
@@ -153,7 +139,7 @@ fun LoginSheet(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.DoorFront,
+                        imageVector = DormIcons.DoorFront,
                         contentDescription = null,
                         tint = Color.White,
                         modifier = Modifier.size(26.dp)
@@ -170,7 +156,7 @@ fun LoginSheet(
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
-                            imageVector = Icons.Rounded.Close,
+                            imageVector = DormIcons.Close,
                             contentDescription = "关闭",
                             tint = colors.textSecondary,
                             modifier = Modifier.size(18.dp)
@@ -206,7 +192,7 @@ fun LoginSheet(
                             .clip(CircleShape)
                             .clickable {
                                 mode = item
-                                errorMessage = null
+                                viewModel.clearLoginError()
                             },
                         shape = CircleShape,
                         color = if (selected) colors.actionBlue.copy(alpha = 0.16f) else colors.surfaceSubtle,
@@ -221,7 +207,7 @@ fun LoginSheet(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
-                                imageVector = if (item == LoginMode.PASSWORD) Icons.Rounded.Key else Icons.Rounded.Sms,
+                                imageVector = if (item == LoginMode.PASSWORD) DormIcons.Key else DormIcons.Sms,
                                 contentDescription = null,
                                 tint = if (selected) colors.actionBlue else colors.textSecondary,
                                 modifier = Modifier.size(15.dp)
@@ -255,7 +241,7 @@ fun LoginSheet(
                 },
                 label = { Text("手机号") },
                 placeholder = { Text("完美校园手机号") },
-                leadingIcon = { Icon(Icons.Rounded.PhoneAndroid, null, tint = colors.textSecondary) },
+                leadingIcon = { Icon(DormIcons.PhoneAndroid, null, tint = colors.textSecondary) },
                 trailingIcon = {
                     if (phone.isNotEmpty()) {
                         Text(
@@ -279,11 +265,11 @@ fun LoginSheet(
                     onValueChange = { password = it },
                     label = { Text("密码") },
                     placeholder = { Text("完美校园登录密码") },
-                    leadingIcon = { Icon(Icons.Rounded.Lock, null, tint = colors.textSecondary) },
+                    leadingIcon = { Icon(DormIcons.Lock, null, tint = colors.textSecondary) },
                     trailingIcon = {
                         IconButton(onClick = { showPassword = !showPassword }) {
                             Icon(
-                                imageVector = if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                imageVector = if (showPassword) DormIcons.VisibilityOff else DormIcons.Visibility,
                                 contentDescription = if (showPassword) "隐藏密码" else "显示密码",
                                 tint = colors.textSecondary
                             )
@@ -307,7 +293,7 @@ fun LoginSheet(
                         onValueChange = { input -> smsCode = input.filter { it.isDigit() }.take(8) },
                         label = { Text("短信验证码") },
                         placeholder = { Text("6 位验证码") },
-                        leadingIcon = { Icon(Icons.Rounded.Sms, null, tint = colors.textSecondary) },
+                        leadingIcon = { Icon(DormIcons.Sms, null, tint = colors.textSecondary) },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         shape = RoundedCornerShape(16.dp),
@@ -322,19 +308,7 @@ fun LoginSheet(
                             .padding(top = 6.dp)
                             .clip(RoundedCornerShape(16.dp))
                             .clickable(enabled = canSendCode) {
-                                isSendingCode = true
-                                errorMessage = null
-                                scope.launch {
-                                    try {
-                                        viewModel.requestSMSCode(phone)
-                                        countdown = 60
-                                        viewModel.showToast("验证码已发送，请查看短信", ToastStyle.SUCCESS)
-                                    } catch (e: Throwable) {
-                                        errorMessage = e.message ?: "发送失败"
-                                    } finally {
-                                        isSendingCode = false
-                                    }
-                                }
+                                viewModel.sendSmsCodeInViewModel(phone)
                             },
                         shape = RoundedCornerShape(16.dp),
                         color = if (canSendCode) colors.actionBlue.copy(alpha = 0.14f) else colors.surfaceSubtle,
@@ -395,7 +369,7 @@ fun LoginSheet(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.Top
                     ) {
-                        Icon(Icons.Rounded.Info, null, tint = colors.actionBlue, modifier = Modifier.size(16.dp))
+                        Icon(DormIcons.Info, null, tint = colors.actionBlue, modifier = Modifier.size(16.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(msg, color = colors.textPrimary, fontSize = 12.sp)
                             if (msg.contains("新设备")) {
@@ -431,7 +405,7 @@ fun LoginSheet(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Rounded.Warning, null, tint = colors.dangerRed, modifier = Modifier.size(16.dp))
+                        Icon(DormIcons.Warning, null, tint = colors.dangerRed, modifier = Modifier.size(16.dp))
                         Text(err, color = colors.textPrimary, fontSize = 12.sp, modifier = Modifier.weight(1f))
                         if (err.contains("新设备")) {
                             Text(
@@ -441,7 +415,7 @@ fun LoginSheet(
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier.clickable {
                                     mode = LoginMode.SMS
-                                    errorMessage = null
+                                    viewModel.clearLoginError()
                                 }
                             )
                         }
@@ -453,21 +427,10 @@ fun LoginSheet(
             Button(
                 onClick = {
                     if (!canSubmit || isSubmitting) return@Button
-                    errorMessage = null
-                    isSubmitting = true
-                    scope.launch {
-                        try {
-                            if (mode == LoginMode.PASSWORD) {
-                                viewModel.loginWithPassword(phone, password)
-                            } else {
-                                viewModel.loginWithSMS(phone, smsCode)
-                            }
-                            onDismiss()
-                        } catch (e: Throwable) {
-                            errorMessage = e.message ?: "登录失败"
-                        } finally {
-                            isSubmitting = false
-                        }
+                    if (mode == LoginMode.PASSWORD) {
+                        viewModel.submitPasswordLogin(phone, password, onSuccess = onDismiss)
+                    } else {
+                        viewModel.submitSmsLogin(phone, smsCode, onSuccess = onDismiss)
                     }
                 },
                 enabled = canSubmit && !isSubmitting,

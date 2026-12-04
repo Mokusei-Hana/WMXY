@@ -13,19 +13,24 @@ struct AmbientBackgroundView: View {
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
     private var colors: [Color] {
         AppTheme.meshColors(for: state, scheme: scheme)
     }
 
+    private var shouldAnimateMesh: Bool {
+        state == .unlocking && !reduceMotion && scenePhase == .active
+    }
+
     var body: some View {
         ZStack {
-            if reduceMotion {
-                mesh(at: 0)
-            } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
-                    mesh(at: context.date.timeIntervalSinceReferenceDate)
+            if shouldAnimateMesh {
+                TimelineView(.animation(minimumInterval: 1.0 / 15.0)) { context in
+                    mesh(at: context.date.timeIntervalSinceReferenceDate, colors: colors)
                 }
+            } else {
+                mesh(at: 0, colors: colors)
             }
 
             ambientGlows
@@ -38,7 +43,7 @@ struct AmbientBackgroundView: View {
 
     // MARK: - Mesh
 
-    private func mesh(at time: TimeInterval) -> some View {
+    private func mesh(at time: TimeInterval, colors: [Color]) -> some View {
         let phase = time * 0.085
         let p1 = Float(0.5 + 0.055 * sin(phase))
         let p3 = Float(0.5 + 0.045 * cos(phase * 0.8))
@@ -60,40 +65,48 @@ struct AmbientBackgroundView: View {
         )
     }
 
-    // MARK: - 环境光晕
+    // MARK: - 环境光晕（纯径向渐变替代超大离屏 .blur）
 
     private var ambientGlows: some View {
         GeometryReader { proxy in
             let size = proxy.size
             let glow = AppTheme.ambientGlow(for: state, scheme: scheme)
             let accent = AppTheme.accent(for: state)
+            let accentOpacity = scheme == .dark ? 0.13 : 0.10
 
             ZStack {
                 Circle()
                     .fill(
                         RadialGradient(
-                            colors: [glow, glow.opacity(0.28), .clear],
+                            stops: [
+                                .init(color: glow, location: 0.0),
+                                .init(color: glow.opacity(0.45), location: 0.35),
+                                .init(color: glow.opacity(0.14), location: 0.68),
+                                .init(color: .clear, location: 1.0)
+                            ],
                             center: .center,
                             startRadius: 0,
-                            endRadius: size.width * 0.72
+                            endRadius: size.width * 0.85
                         )
                     )
                     .frame(width: size.width * 1.7, height: size.width * 1.7)
                     .position(x: size.width * 0.22, y: size.height * 0.28)
-                    .blur(radius: 46)
 
                 Circle()
                     .fill(
                         RadialGradient(
-                            colors: [accent.opacity(scheme == .dark ? 0.13 : 0.10), .clear],
+                            stops: [
+                                .init(color: accent.opacity(accentOpacity), location: 0.0),
+                                .init(color: accent.opacity(accentOpacity * 0.42), location: 0.45),
+                                .init(color: .clear, location: 1.0)
+                            ],
                             center: .center,
                             startRadius: 0,
-                            endRadius: size.width * 0.55
+                            endRadius: size.width * 0.65
                         )
                     )
                     .frame(width: size.width * 1.3, height: size.width * 1.3)
                     .position(x: size.width * 0.84, y: size.height * 0.66)
-                    .blur(radius: 54)
 
                 // 顶部极轻高光，让标题区域更通透
                 LinearGradient(

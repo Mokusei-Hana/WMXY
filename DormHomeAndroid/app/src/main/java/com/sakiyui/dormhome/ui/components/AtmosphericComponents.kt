@@ -3,7 +3,6 @@ package com.sakiyui.dormhome.ui.components
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -17,10 +16,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -29,6 +24,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -40,6 +36,7 @@ import androidx.compose.ui.unit.sp
 import com.sakiyui.dormhome.core.viewmodel.DoorVisualState
 import com.sakiyui.dormhome.core.viewmodel.ToastMessage
 import com.sakiyui.dormhome.core.viewmodel.ToastStyle
+import com.sakiyui.dormhome.ui.icons.DormIcons
 import com.sakiyui.dormhome.ui.theme.DormTheme
 
 /**
@@ -71,26 +68,27 @@ fun AtmosphericBackground(
     val topGlow by animateColorAsState(targetTop, tween(750), label = "topGlow")
     val sideGlow by animateColorAsState(targetSide, tween(750), label = "sideGlow")
 
-    Canvas(
+    Box(
         modifier = modifier
             .fillMaxSize()
             .background(colors.bgBase)
-    ) {
-        drawRect(
-            brush = Brush.radialGradient(
-                colors = listOf(topGlow.copy(alpha = if (colors.isDark) 0.9f else 0.85f), Color.Transparent),
-                center = Offset(size.width * 0.22f, size.height * 0.12f),
-                radius = size.width * 1.05f
-            )
-        )
-        drawRect(
-            brush = Brush.radialGradient(
-                colors = listOf(sideGlow.copy(alpha = if (colors.isDark) 0.75f else 0.7f), Color.Transparent),
-                center = Offset(size.width * 0.88f, size.height * 0.36f),
-                radius = size.width * 0.9f
-            )
-        )
-    }
+            .drawWithCache {
+                val topBrush = Brush.radialGradient(
+                    colors = listOf(topGlow.copy(alpha = if (colors.isDark) 0.9f else 0.85f), Color.Transparent),
+                    center = Offset(size.width * 0.22f, size.height * 0.12f),
+                    radius = size.width * 1.05f
+                )
+                val sideBrush = Brush.radialGradient(
+                    colors = listOf(sideGlow.copy(alpha = if (colors.isDark) 0.75f else 0.7f), Color.Transparent),
+                    center = Offset(size.width * 0.88f, size.height * 0.36f),
+                    radius = size.width * 0.9f
+                )
+                onDrawBehind {
+                    drawRect(brush = topBrush)
+                    drawRect(brush = sideBrush)
+                }
+            }
+    )
 }
 
 @Composable
@@ -123,9 +121,9 @@ fun DormToastBanner(
 ) {
     val colors = DormTheme.colors
     val (icon, tint) = when (toast.style) {
-        ToastStyle.SUCCESS -> Icons.Rounded.CheckCircle to colors.onlineGreen
-        ToastStyle.INFO -> Icons.Rounded.AutoAwesome to colors.actionBlue
-        ToastStyle.ERROR -> Icons.Rounded.Warning to colors.dangerRed
+        ToastStyle.SUCCESS -> DormIcons.CheckCircle to colors.onlineGreen
+        ToastStyle.INFO -> DormIcons.AutoAwesome to colors.actionBlue
+        ToastStyle.ERROR -> DormIcons.Warning to colors.dangerRed
     }
 
     Surface(

@@ -10,7 +10,7 @@
 
 import Foundation
 
-final class SWAEClient {
+actor SWAEClient {
 
     // MARK: - 常量
 
@@ -27,8 +27,22 @@ final class SWAEClient {
 
     private let session: URLSession
 
+    // MARK: - 级联选房内存缓存
+
+    private var zonesCache: [String: [SWAEZone]] = [:]
+    private var buildingsCache: [String: [SWAEBuilding]] = [:]
+    private var floorsCache: [String: [SWAEFloor]] = [:]
+    private var roomsCache: [String: [SWAERoomOption]] = [:]
+
     init(session: URLSession = .shared) {
         self.session = session
+    }
+
+    func clearCache() {
+        zonesCache.removeAll()
+        buildingsCache.removeAll()
+        floorsCache.removeAll()
+        roomsCache.removeAll()
     }
 
     // MARK: - 房间绑定
@@ -63,7 +77,7 @@ final class SWAEClient {
         return detail
     }
 
-    /// 手动选房：级联接口不返回 roomverify 时，按 2502 的已知格式依次只读探测。
+    /// 手动选房：优先试探高优先级 roomverify；未命中时以有限并发探测剩余候选，命中即取消其余请求。
     func fetchRoomDetail(
         room: SWAERoomOption,
         zoneID: Int,
@@ -84,13 +98,78 @@ final class SWAEClient {
         }
 
         var lastError: Error?
-        for candidate in candidates {
+        var remaining = candidates
+
+        // 若有服务端已知/已绑定优先候选，先单独尝试以省去并发冗余请求。
+        let hasPriority = (preferredVerify?.isEmpty == false) || (room.roomverify?.isEmpty == false)
+        if hasPriority, let first = remaining.first {
+            remaining.removeFirst()
             do {
-                return try await fetchRoomDetail(roomverify: candidate, account: account)
+                return try await fetchRoomDetail(roomverify: first, account: account)
             } catch let error as WMXYError {
                 lastError = error
                 if case .network = error { throw error }
             } catch {
+                lastError = error
+            }
+        }
+
+        if !remaining.isEmpty {
+            let maxConcurrent = 3
+            let probeResult = try await withThrowingTaskGroup(
+                of: Result<SWAERoomDetail, Error>.self
+            ) { group -> Result<SWAERoomDetail, Error>? in
+                var iterator = remaining.makeIterator()
+                for _ in 0..<min(maxConcurrent, remaining.count) {
+                    if let candidate = iterator.next() {
+                        group.addTask {
+                            do {
+                                let detail = try await self.fetchRoomDetail(
+                                    roomverify: candidate,
+                                    account: account
+                                )
+                                return .success(detail)
+                            } catch {
+                                return .failure(error)
+                            }
+                        }
+                    }
+                }
+
+                var failure: Error?
+                while let outcome = try await group.next() {
+                    switch outcome {
+                    case .success(let detail):
+                        group.cancelAll()
+                        return .success(detail)
+                    case .failure(let error):
+                        failure = error
+                        if let wmxy = error as? WMXYError, case .network = wmxy {
+                            group.cancelAll()
+                            throw wmxy
+                        }
+                        if let nextCandidate = iterator.next() {
+                            group.addTask {
+                                do {
+                                    let detail = try await self.fetchRoomDetail(
+                                        roomverify: nextCandidate,
+                                        account: account
+                                    )
+                                    return .success(detail)
+                                } catch {
+                                    return .failure(error)
+                                }
+                            }
+                        }
+                    }
+                }
+                return failure.map { .failure($0) }
+            }
+
+            if case .success(let detail) = probeResult {
+                return detail
+            }
+            if case .failure(let error) = probeResult {
                 lastError = error
             }
         }
@@ -106,38 +185,69 @@ final class SWAEClient {
         throw WMXYError.server("未能读取该房间水电，请确认房间是否存在")
     }
 
-    // MARK: - 级联选房
+    // MARK: - 级联选房（带内存缓存）
 
-    func fetchZones(account: String) async throws -> [SWAEZone] {
+    func fetchZones(account: String, forceRefresh: Bool = false) async throws -> [SWAEZone] {
+        if !forceRefresh, let cached = zonesCache[account], !cached.isEmpty {
+            return cached
+        }
         let inner = try await invoke(cmd: "getzonelist", account: account)
-        return SWAEParsing.zones(from: inner)
+        let list = SWAEParsing.zones(from: inner)
+        if !list.isEmpty {
+            zonesCache[account] = list
+        }
+        return list
     }
 
-    func fetchBuildings(zoneId: Int, account: String) async throws -> [SWAEBuilding] {
+    func fetchBuildings(zoneId: Int, account: String, forceRefresh: Bool = false) async throws -> [SWAEBuilding] {
+        let key = "\(account)|\(zoneId)"
+        if !forceRefresh, let cached = buildingsCache[key], !cached.isEmpty {
+            return cached
+        }
         let inner = try await invoke(
             cmd: "getbuildlist",
             payload: ["zoneid": zoneId],
             account: account
         )
-        return SWAEParsing.buildings(from: inner)
+        let list = SWAEParsing.buildings(from: inner)
+        if !list.isEmpty {
+            buildingsCache[key] = list
+        }
+        return list
     }
 
-    func fetchFloors(buildId: Int, account: String) async throws -> [SWAEFloor] {
+    func fetchFloors(buildId: Int, account: String, forceRefresh: Bool = false) async throws -> [SWAEFloor] {
+        let key = "\(account)|\(buildId)"
+        if !forceRefresh, let cached = floorsCache[key], !cached.isEmpty {
+            return cached
+        }
         let inner = try await invoke(
             cmd: "getfloorlist",
             payload: ["buildid": buildId],
             account: account
         )
-        return SWAEParsing.floors(from: inner)
+        let list = SWAEParsing.floors(from: inner)
+        if !list.isEmpty {
+            floorsCache[key] = list
+        }
+        return list
     }
 
-    func fetchRooms(floorId: Int, account: String) async throws -> [SWAERoomOption] {
+    func fetchRooms(floorId: Int, account: String, forceRefresh: Bool = false) async throws -> [SWAERoomOption] {
+        let key = "\(account)|\(floorId)"
+        if !forceRefresh, let cached = roomsCache[key], !cached.isEmpty {
+            return cached
+        }
         let inner = try await invoke(
             cmd: "getroomnumlist",
             payload: ["floorid": floorId],
             account: account
         )
-        return SWAEParsing.rooms(from: inner)
+        let list = SWAEParsing.rooms(from: inner)
+        if !list.isEmpty {
+            roomsCache[key] = list
+        }
+        return list
     }
 
     // MARK: - 配置
@@ -250,18 +360,32 @@ final class SWAEClient {
         return inner
     }
 
-    // MARK: - 时间戳
+    // MARK: - 时间戳（线程安全、零 DateFormatter 构造）
+
+    private static let shanghaiCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        return calendar
+    }()
 
     /// 17 位：yyyyMMddHHmmss000，按服务端所在的中国时区生成。
-    static func timestamp17(now: Date = Date()) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
-        formatter.dateFormat = "yyyyMMddHHmmss"
-        return formatter.string(from: now) + "000"
+    nonisolated static func timestamp17(now: Date = Date()) -> String {
+        let comps = shanghaiCalendar.dateComponents(
+            [.year, .month, .day, .hour, .minute, .second],
+            from: now
+        )
+        return String(
+            format: "%04d%02d%02d%02d%02d%02d000",
+            comps.year ?? 0,
+            comps.month ?? 0,
+            comps.day ?? 0,
+            comps.hour ?? 0,
+            comps.minute ?? 0,
+            comps.second ?? 0
+        )
     }
 
-    static func millisecondTimestamp(now: Date = Date()) -> String {
+    nonisolated static func millisecondTimestamp(now: Date = Date()) -> String {
         String(Int64((now.timeIntervalSince1970 * 1000).rounded(.down)))
     }
 }

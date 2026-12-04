@@ -3,6 +3,8 @@ package com.sakiyui.dormhome.core.storage
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -39,11 +41,19 @@ class CredentialVault(context: Context) {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     }
 
-    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val prefs by lazy { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
     private val json = Json { ignoreUnknownKeys = true }
+    private val keyLock = Any()
+
+    @Volatile
+    private var cachedSecretKey: SecretKey? = null
 
     fun save(phone: String, password: String) {
         saveEncrypted(KEY_BLOB, json.encodeToString(Credentials(phone, password)))
+    }
+
+    suspend fun saveAsync(phone: String, password: String) = withContext(Dispatchers.IO) {
+        save(phone, password)
     }
 
     fun load(): Credentials? {
@@ -51,8 +61,16 @@ class CredentialVault(context: Context) {
         return runCatching { json.decodeFromString<Credentials>(plain) }.getOrNull()
     }
 
+    suspend fun loadAsync(): Credentials? = withContext(Dispatchers.IO) {
+        load()
+    }
+
     fun clear() {
         prefs.edit().remove(KEY_BLOB).apply()
+    }
+
+    suspend fun clearAsync() = withContext(Dispatchers.IO) {
+        clear()
     }
 
     fun saveToken(phone: String, userId: String, token: String) {
@@ -60,13 +78,25 @@ class CredentialVault(context: Context) {
         saveEncrypted(KEY_TOKEN_BLOB, json.encodeToString(SessionToken(phone, userId, token)))
     }
 
+    suspend fun saveTokenAsync(phone: String, userId: String, token: String) = withContext(Dispatchers.IO) {
+        saveToken(phone, userId, token)
+    }
+
     fun loadToken(): SessionToken? {
         val plain = loadDecrypted(KEY_TOKEN_BLOB) ?: return null
         return runCatching { json.decodeFromString<SessionToken>(plain) }.getOrNull()
     }
 
+    suspend fun loadTokenAsync(): SessionToken? = withContext(Dispatchers.IO) {
+        loadToken()
+    }
+
     fun clearToken() {
         prefs.edit().remove(KEY_TOKEN_BLOB).apply()
+    }
+
+    suspend fun clearTokenAsync() = withContext(Dispatchers.IO) {
+        clearToken()
     }
 
     private fun saveEncrypted(prefKey: String, plaintext: String) {
@@ -102,20 +132,27 @@ class CredentialVault(context: Context) {
     }
 
     private fun getOrCreateSecretKey(): SecretKey {
-        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
-        if (existing != null) return existing
+        cachedSecretKey?.let { return it }
+        return synchronized(keyLock) {
+            cachedSecretKey?.let { return@synchronized it }
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+            if (existing != null) {
+                cachedSecretKey = existing
+                return@synchronized existing
+            }
 
-        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-        val spec = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .build()
-        generator.init(spec)
-        return generator.generateKey()
+            val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+            val spec = KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+            generator.init(spec)
+            generator.generateKey().also { cachedSecretKey = it }
+        }
     }
 }

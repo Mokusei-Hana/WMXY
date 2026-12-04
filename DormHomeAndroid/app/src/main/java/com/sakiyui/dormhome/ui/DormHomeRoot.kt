@@ -21,15 +21,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.GridView
-import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,11 +36,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.sakiyui.dormhome.core.modules.ServiceModuleKind
 import com.sakiyui.dormhome.core.viewmodel.AppTab
 import com.sakiyui.dormhome.core.viewmodel.DormAppViewModel
 import com.sakiyui.dormhome.ui.components.AtmosphericBackground
 import com.sakiyui.dormhome.ui.components.DormToastBanner
+import com.sakiyui.dormhome.ui.icons.DormIcons
 import com.sakiyui.dormhome.ui.screens.CampusCardScreen
 import com.sakiyui.dormhome.ui.screens.ClimateControlScreen
 import com.sakiyui.dormhome.ui.screens.HomeScreen
@@ -59,8 +56,8 @@ import com.sakiyui.dormhome.ui.theme.DormTheme
 
 @Composable
 fun DormHomeRoot(viewModel: DormAppViewModel) {
-    val persisted by viewModel.persistedState.collectAsState()
-    val ui by viewModel.ui.collectAsState()
+    val persisted by viewModel.persistedState.collectAsStateWithLifecycle()
+    val ui by viewModel.ui.collectAsStateWithLifecycle()
     var activeSecondary by remember { mutableStateOf<ServiceModuleKind?>(null) }
 
     BackHandler(enabled = activeSecondary != null) {
@@ -194,9 +191,9 @@ private fun FloatingBottomNavBar(
             AppTab.entries.forEach { tab ->
                 val selected = tab == selectedTab
                 val icon = when (tab) {
-                    AppTab.HOME -> Icons.Rounded.Home
-                    AppTab.LIFE -> Icons.Rounded.GridView
-                    AppTab.SETTINGS -> Icons.Rounded.Settings
+                    AppTab.HOME -> DormIcons.Home
+                    AppTab.LIFE -> DormIcons.GridView
+                    AppTab.SETTINGS -> DormIcons.Settings
                 }
 
                 Surface(

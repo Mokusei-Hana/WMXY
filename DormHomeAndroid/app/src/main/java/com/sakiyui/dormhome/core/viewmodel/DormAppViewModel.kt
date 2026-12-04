@@ -23,7 +23,10 @@ import com.sakiyui.dormhome.core.network.WMXYLoginResult
 import com.sakiyui.dormhome.core.storage.DormStore
 import com.sakiyui.dormhome.core.storage.PersistedState
 import com.sakiyui.dormhome.core.storage.ThemeMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -58,13 +61,15 @@ data class ToastMessage(
     val style: ToastStyle
 )
 
+/**
+ * 顶层稳定 UI 状态（不含每秒变化的倒计时，倒计时由独立的 unlockCountdown StateFlow 驱动）。
+ */
 data class AppUiState(
     val selectedTab: AppTab = AppTab.HOME,
     val doorState: DoorVisualState = DoorVisualState.LOCKED,
     val selectedDeviceId: String? = null,
     val isBusy: Boolean = false,
     val isRefreshing: Boolean = false,
-    val unlockCountdown: Int? = null,
     val showLogin: Boolean = false,
     val loginNotice: String? = null,
     val toast: ToastMessage? = null,
@@ -74,7 +79,38 @@ data class AppUiState(
     val utilityConfig: SWAEConfig? = null
 )
 
+/**
+ * 选房弹窗状态（由 viewModelScope 托管，自动取消旧级联请求，避免 Composable 退出丢状态或竞态）。
+ */
+data class RoomPickerUiState(
+    val zones: List<SWAEZone> = emptyList(),
+    val buildings: List<SWAEBuilding> = emptyList(),
+    val floors: List<SWAEFloor> = emptyList(),
+    val rooms: List<SWAERoomOption> = emptyList(),
+    val selectedZone: SWAEZone? = null,
+    val selectedBuilding: SWAEBuilding? = null,
+    val selectedFloor: SWAEFloor? = null,
+    val loadingStep: Int? = null,
+    val queryingRoomId: Int? = null,
+    val errorMessage: String? = null
+)
+
+/**
+ * 登录弹窗业务状态（由 viewModelScope 托管网络请求）。
+ */
+data class LoginActionState(
+    val isSubmitting: Boolean = false,
+    val isSendingCode: Boolean = false,
+    val smsCooldownSeconds: Int = 0,
+    val errorMessage: String? = null
+)
+
 class DormAppViewModel(application: Application) : AndroidViewModel(application) {
+
+    companion object {
+        private const val H5_CONFIG_TTL_MILLIS = 24 * 60 * 60 * 1000L
+        private const val SILENT_UTILITIES_THROTTLE_MILLIS = 15 * 1000L
+    }
 
     val store = DormStore(application.applicationContext)
     val persistedState: StateFlow<PersistedState> = store.state
@@ -87,16 +123,26 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
     )
     val ui: StateFlow<AppUiState> = _ui.asStateFlow()
 
+    /** 独立的高频倒计时状态流，仅在首页锁芯区域订阅，避免每秒触发整树与主题重组。 */
+    private val _unlockCountdown = MutableStateFlow<Int?>(null)
+    val unlockCountdown: StateFlow<Int?> = _unlockCountdown.asStateFlow()
+
+    private val _roomPicker = MutableStateFlow(RoomPickerUiState())
+    val roomPicker: StateFlow<RoomPickerUiState> = _roomPicker.asStateFlow()
+
+    private val _loginAction = MutableStateFlow(LoginActionState())
+    val loginAction: StateFlow<LoginActionState> = _loginAction.asStateFlow()
+
     private var isSessionReady = false
     private val sessionMutex = Mutex()
     private var relockJob: Job? = null
     private var toastJob: Job? = null
+    private var smsCooldownJob: Job? = null
+    private var roomPickerCascadeJob: Job? = null
+    private var roomPickerQueryJob: Job? = null
 
-    init {
-        if (store.current.isLoggedIn && !store.current.outid.isNullOrEmpty()) {
-            scheduleUtilitiesRefresh()
-        }
-    }
+    private var h5ConfigFetchedAtMillis: Long = 0L
+    private var lastSilentUtilitiesTriggerAtMillis: Long = 0L
 
     fun selectTab(tab: AppTab) {
         _ui.update { it.copy(selectedTab = tab) }
@@ -151,7 +197,8 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
             try {
                 val successMessage: String
                 if (store.current.isLoggedIn) {
-                    withSessionRetry {
+                    // 开门场景无需重新拉取 pageList，按需跳过省 1 次 RTT
+                    withSessionRetry(fetchDevicesOnResume = false) {
                         client.openDoor(device)
                     }
                     successMessage = "开锁成功"
@@ -178,6 +225,8 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
                 startRelockCountdown()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Throwable) {
                 _ui.update {
                     it.copy(doorState = DoorVisualState.LOCKED, isBusy = false)
@@ -202,10 +251,10 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
                 )
             )
         }
+        _unlockCountdown.value = null
         _ui.update {
             it.copy(
                 doorState = DoorVisualState.LOCKED,
-                unlockCountdown = null,
                 lastOperationText = if (auto) "已自动上锁" else "已手动上锁"
             )
         }
@@ -224,13 +273,13 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
     private fun startRelockCountdown() {
         stopRelockCountdown()
         val total = maxOf(1, store.current.autoRelockSeconds)
-        _ui.update { it.copy(unlockCountdown = total) }
+        _unlockCountdown.value = total
         relockJob = viewModelScope.launch {
             var remaining = total
             while (remaining > 0) {
                 delay(1000)
                 remaining -= 1
-                _ui.update { it.copy(unlockCountdown = remaining) }
+                _unlockCountdown.value = remaining
             }
             lock(auto = true)
         }
@@ -254,7 +303,7 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             try {
                 if (store.current.isLoggedIn) {
-                    val list = withSessionRetry {
+                    val list = withSessionRetry(fetchDevicesOnResume = false) {
                         client.fetchDevicesAfterLogin()
                     }
                     store.updateDevices(list)
@@ -266,6 +315,8 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
                     delay(500)
                     showToast("门锁状态已刷新", ToastStyle.INFO)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Throwable) {
                 handleFailure(e)
             } finally {
@@ -278,47 +329,76 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
 
     private val utilityAccount: String get() = store.current.outid ?: ""
 
-    fun scheduleUtilitiesRefresh() {
-        viewModelScope.launch { refreshUtilities(silent = true) }
+    fun triggerUtilitiesRefresh(silent: Boolean = false) {
+        if (silent) {
+            val now = System.currentTimeMillis()
+            if (_ui.value.isUtilitiesLoading ||
+                now - lastSilentUtilitiesTriggerAtMillis < SILENT_UTILITIES_THROTTLE_MILLIS
+            ) {
+                return
+            }
+            lastSilentUtilitiesTriggerAtMillis = now
+        }
+        viewModelScope.launch { refreshUtilities(silent = silent) }
     }
+
+    fun scheduleUtilitiesRefresh() = triggerUtilitiesRefresh(silent = true)
 
     suspend fun refreshUtilities(silent: Boolean = false) {
         if (_ui.value.isUtilitiesLoading) return
         _ui.update { it.copy(isUtilitiesLoading = true) }
         val account = utilityAccount
+        val now = System.currentTimeMillis()
+        val needConfig = _ui.value.utilityConfig == null ||
+            (now - h5ConfigFetchedAtMillis >= H5_CONFIG_TTL_MILLIS)
+
         try {
-            val rooms = swae.fetchBoundRooms(account)
-            store.applyBoundRooms(rooms)
-            val verify = store.current.selectedRoomVerify
-            if (!verify.isNullOrEmpty()) {
-                try {
-                    val detail = swae.fetchRoomDetail(verify, account)
-                    store.applyRoomDetail(detail)
-                } catch (e: Throwable) {
-                    val fallback = rooms.firstOrNull()
-                    if (rooms.none { it.roomVerify == verify } && fallback != null) {
-                        val detail = swae.fetchRoomDetail(fallback.roomVerify, account)
-                        store.selectUtilityRoom(fallback)
-                        store.applyRoomDetail(detail)
-                    } else {
-                        throw e
-                    }
+            coroutineScope {
+                val configDeferred = if (needConfig) {
+                    async { runCatching { swae.fetchH5Config(account) }.getOrNull() }
+                } else {
+                    null
                 }
-            } else {
-                store.markUtilitySynced()
+                val roomsDeferred = async { swae.fetchBoundRooms(account) }
+
+                val rooms = roomsDeferred.await()
+                store.applyBoundRooms(rooms)
+                val verify = store.current.selectedRoomVerify
+                if (!verify.isNullOrEmpty()) {
+                    try {
+                        val detail = swae.fetchRoomDetail(verify, account)
+                        store.applyRoomDetail(detail)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        val fallback = rooms.firstOrNull()
+                        if (rooms.none { it.roomVerify == verify } && fallback != null) {
+                            val detail = swae.fetchRoomDetail(fallback.roomVerify, account)
+                            store.selectUtilityRoom(fallback)
+                            store.applyRoomDetail(detail)
+                        } else {
+                            throw e
+                        }
+                    }
+                } else {
+                    store.markUtilitySynced()
+                }
+
+                configDeferred?.await()?.let { cfg ->
+                    h5ConfigFetchedAtMillis = System.currentTimeMillis()
+                    _ui.update { it.copy(utilityConfig = cfg) }
+                }
             }
             _ui.update { it.copy(utilitiesError = null) }
             if (!silent) showToast("水电数据已更新", ToastStyle.SUCCESS)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
             val msg = e.message ?: "水电同步失败"
             _ui.update { it.copy(utilitiesError = msg) }
             if (!silent) showToast("水电同步失败 · $msg", ToastStyle.ERROR)
         } finally {
             _ui.update { it.copy(isUtilitiesLoading = false) }
-        }
-
-        runCatching { swae.fetchH5Config(account) }.getOrNull()?.let { cfg ->
-            _ui.update { it.copy(utilityConfig = cfg) }
         }
     }
 
@@ -340,6 +420,8 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
             store.applyRoomDetail(detail)
             _ui.update { it.copy(utilitiesError = null) }
             if (announce) showToast("已更新 ${detail.roomFullName}", ToastStyle.SUCCESS)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
             val msg = e.message ?: "水电查询失败"
             _ui.update { it.copy(utilitiesError = msg) }
@@ -349,80 +431,267 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    suspend fun selectUtilityRoom(
-        room: SWAERoomOption,
-        zone: SWAEZone,
-        building: SWAEBuilding,
-        floor: SWAEFloor
-    ) {
-        if (_ui.value.isUtilitiesLoading) return
-        _ui.update { it.copy(isUtilitiesLoading = true) }
-        try {
-            val preferredVerify = store.current.boundRooms.firstOrNull {
-                UtilityRoomName.matches(it.roomFullName, room.name)
-            }?.roomVerify
-            val detail = swae.fetchRoomDetail(
-                room = room,
-                zoneID = zone.id,
-                buildID = building.id,
-                floorID = floor.id,
-                preferredVerify = preferredVerify,
-                account = utilityAccount
-            )
-            store.selectUtilityRoom(detail.roomVerify, detail.roomFullName)
-            store.applyRoomDetail(detail)
-            _ui.update { it.copy(utilitiesError = null) }
-            showToast("已切换 · ${detail.roomFullName}", ToastStyle.SUCCESS)
-        } catch (e: Throwable) {
-            _ui.update { it.copy(utilitiesError = e.message) }
-            throw e
-        } finally {
-            _ui.update { it.copy(isUtilitiesLoading = false) }
+    // MARK: - 级联选房（由 viewModelScope 托管）
+
+    fun openRoomPicker() {
+        roomPickerCascadeJob?.cancel()
+        roomPickerQueryJob?.cancel()
+        _roomPicker.value = RoomPickerUiState(loadingStep = 1)
+        roomPickerCascadeJob = viewModelScope.launch {
+            try {
+                val zones = swae.fetchZones(utilityAccount)
+                _roomPicker.update { it.copy(zones = zones, loadingStep = null, errorMessage = null) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                _roomPicker.update { it.copy(loadingStep = null, errorMessage = e.message ?: "加载校区失败") }
+            }
         }
     }
 
-    suspend fun loadZones(): List<SWAEZone> = swae.fetchZones(utilityAccount)
-    suspend fun loadBuildings(zone: SWAEZone): List<SWAEBuilding> = swae.fetchBuildings(zone.id, utilityAccount)
-    suspend fun loadFloors(building: SWAEBuilding): List<SWAEFloor> = swae.fetchFloors(building.id, utilityAccount)
-    suspend fun loadRooms(floor: SWAEFloor): List<SWAERoomOption> = swae.fetchRooms(floor.id, utilityAccount)
-
-    // MARK: - 登录 / 退出 / 演示
-
-    suspend fun loginWithPassword(phone: String, password: String) {
-        val result = client.loginPassword(phone, password, store.current.deviceId)
-        applyLogin(result, password)
+    fun selectPickerZone(zone: SWAEZone) {
+        roomPickerCascadeJob?.cancel()
+        _roomPicker.update {
+            it.copy(
+                selectedZone = zone,
+                selectedBuilding = null,
+                selectedFloor = null,
+                buildings = emptyList(),
+                floors = emptyList(),
+                rooms = emptyList(),
+                loadingStep = 2,
+                errorMessage = null
+            )
+        }
+        roomPickerCascadeJob = viewModelScope.launch {
+            try {
+                val res = swae.fetchBuildings(zone.id, utilityAccount)
+                _roomPicker.update { cur ->
+                    if (cur.selectedZone?.id == zone.id) {
+                        cur.copy(buildings = res, loadingStep = null)
+                    } else cur
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                _roomPicker.update { cur ->
+                    if (cur.selectedZone?.id == zone.id) {
+                        cur.copy(loadingStep = null, errorMessage = e.message ?: "加载楼栋失败")
+                    } else cur
+                }
+            }
+        }
     }
 
-    suspend fun requestSMSCode(phone: String) {
-        if (!isValidPhone(phone)) throw WMXYError.Server("请输入 11 位手机号")
-        client.sendSMSCode(phone, store.current.deviceId)
+    fun selectPickerBuilding(building: SWAEBuilding) {
+        roomPickerCascadeJob?.cancel()
+        _roomPicker.update {
+            it.copy(
+                selectedBuilding = building,
+                selectedFloor = null,
+                floors = emptyList(),
+                rooms = emptyList(),
+                loadingStep = 3,
+                errorMessage = null
+            )
+        }
+        roomPickerCascadeJob = viewModelScope.launch {
+            try {
+                val res = swae.fetchFloors(building.id, utilityAccount)
+                _roomPicker.update { cur ->
+                    if (cur.selectedBuilding?.id == building.id) {
+                        cur.copy(floors = res, loadingStep = null)
+                    } else cur
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                _roomPicker.update { cur ->
+                    if (cur.selectedBuilding?.id == building.id) {
+                        cur.copy(loadingStep = null, errorMessage = e.message ?: "加载楼层失败")
+                    } else cur
+                }
+            }
+        }
     }
 
-    suspend fun loginWithSMS(phone: String, code: String) {
-        if (!isValidPhone(phone)) throw WMXYError.Server("请输入 11 位手机号")
-        if (code.length !in 4..8) throw WMXYError.Server("请输入有效的短信验证码")
-        val result = client.loginSMS(phone, code, store.current.deviceId)
-        applyLogin(result, null)
+    fun selectPickerFloor(floor: SWAEFloor) {
+        roomPickerCascadeJob?.cancel()
+        _roomPicker.update {
+            it.copy(
+                selectedFloor = floor,
+                rooms = emptyList(),
+                loadingStep = 4,
+                errorMessage = null
+            )
+        }
+        roomPickerCascadeJob = viewModelScope.launch {
+            try {
+                val res = swae.fetchRooms(floor.id, utilityAccount)
+                _roomPicker.update { cur ->
+                    if (cur.selectedFloor?.id == floor.id) {
+                        cur.copy(rooms = res, loadingStep = null)
+                    } else cur
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                _roomPicker.update { cur ->
+                    if (cur.selectedFloor?.id == floor.id) {
+                        cur.copy(loadingStep = null, errorMessage = e.message ?: "加载房间失败")
+                    } else cur
+                }
+            }
+        }
     }
 
-    private fun applyLogin(result: WMXYLoginResult, password: String?) {
+    fun selectPickerRoom(room: SWAERoomOption, onSuccess: () -> Unit) {
+        val state = _roomPicker.value
+        if (state.queryingRoomId != null) return
+        val zone = state.selectedZone ?: return
+        val building = state.selectedBuilding ?: return
+        val floor = state.selectedFloor ?: return
+
+        _roomPicker.update { it.copy(queryingRoomId = room.id, errorMessage = null) }
+        roomPickerQueryJob?.cancel()
+        roomPickerQueryJob = viewModelScope.launch {
+            _ui.update { it.copy(isUtilitiesLoading = true) }
+            try {
+                val preferredVerify = store.current.boundRooms.firstOrNull {
+                    UtilityRoomName.matches(it.roomFullName, room.name)
+                }?.roomVerify
+                val detail = swae.fetchRoomDetail(
+                    room = room,
+                    zoneID = zone.id,
+                    buildID = building.id,
+                    floorID = floor.id,
+                    preferredVerify = preferredVerify,
+                    account = utilityAccount
+                )
+                store.selectUtilityRoom(detail.roomVerify, detail.roomFullName)
+                store.applyRoomDetail(detail)
+                _ui.update { it.copy(utilitiesError = null) }
+                _roomPicker.update { it.copy(queryingRoomId = null, errorMessage = null) }
+                showToast("已切换 · ${detail.roomFullName}", ToastStyle.SUCCESS)
+                onSuccess()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                val msg = e.message ?: "查询房间水电失败"
+                _ui.update { it.copy(utilitiesError = msg) }
+                _roomPicker.update { it.copy(queryingRoomId = null, errorMessage = msg) }
+            } finally {
+                _ui.update { it.copy(isUtilitiesLoading = false) }
+            }
+        }
+    }
+
+    // MARK: - 登录 / 退出 / 演示（由 viewModelScope 托管）
+
+    suspend fun loadSavedPhoneAsync(): String? = store.vault.loadAsync()?.phone
+
+    fun clearLoginError() {
+        _loginAction.update { it.copy(errorMessage = null) }
+    }
+
+    fun sendSmsCodeInViewModel(phone: String) {
+        val cur = _loginAction.value
+        if (cur.isSendingCode || cur.smsCooldownSeconds > 0) return
+        if (!isValidPhone(phone)) {
+            _loginAction.update { it.copy(errorMessage = "请输入 11 位手机号") }
+            return
+        }
+        _loginAction.update { it.copy(isSendingCode = true, errorMessage = null) }
+        viewModelScope.launch {
+            try {
+                client.sendSMSCode(phone, store.current.deviceId)
+                startSmsCooldown()
+                showToast("验证码已发送，请查看短信", ToastStyle.SUCCESS)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                _loginAction.update { it.copy(errorMessage = e.message ?: "发送失败") }
+            } finally {
+                _loginAction.update { it.copy(isSendingCode = false) }
+            }
+        }
+    }
+
+    private fun startSmsCooldown() {
+        smsCooldownJob?.cancel()
+        _loginAction.update { it.copy(smsCooldownSeconds = 60) }
+        smsCooldownJob = viewModelScope.launch {
+            var remaining = 60
+            while (remaining > 0) {
+                delay(1000)
+                remaining -= 1
+                _loginAction.update { it.copy(smsCooldownSeconds = remaining) }
+            }
+        }
+    }
+
+    fun submitPasswordLogin(phone: String, password: String, onSuccess: () -> Unit) {
+        if (_loginAction.value.isSubmitting) return
+        _loginAction.update { it.copy(isSubmitting = true, errorMessage = null) }
+        viewModelScope.launch {
+            try {
+                val result = client.loginPassword(phone, password, store.current.deviceId)
+                applyLogin(result, password)
+                onSuccess()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                _loginAction.update { it.copy(errorMessage = e.message ?: "登录失败") }
+            } finally {
+                _loginAction.update { it.copy(isSubmitting = false) }
+            }
+        }
+    }
+
+    fun submitSmsLogin(phone: String, code: String, onSuccess: () -> Unit) {
+        if (_loginAction.value.isSubmitting) return
+        if (!isValidPhone(phone)) {
+            _loginAction.update { it.copy(errorMessage = "请输入 11 位手机号") }
+            return
+        }
+        if (code.length !in 4..8) {
+            _loginAction.update { it.copy(errorMessage = "请输入有效的短信验证码") }
+            return
+        }
+        _loginAction.update { it.copy(isSubmitting = true, errorMessage = null) }
+        viewModelScope.launch {
+            try {
+                val result = client.loginSMS(phone, code, store.current.deviceId)
+                applyLogin(result, null)
+                onSuccess()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                _loginAction.update { it.copy(errorMessage = e.message ?: "登录失败") }
+            } finally {
+                _loginAction.update { it.copy(isSubmitting = false) }
+            }
+        }
+    }
+
+    private suspend fun applyLogin(result: WMXYLoginResult, password: String?) {
         store.applyLogin(result)
         if (!store.current.rememberCredentials) {
-            store.vault.clear()
+            store.vault.clearAsync()
         } else if (!password.isNullOrEmpty()) {
-            store.vault.save(result.phone, password)
+            store.vault.saveAsync(result.phone, password)
         } else {
-            val existing = store.vault.load()
+            val existing = store.vault.loadAsync()
             if (existing != null && existing.phone != result.phone) {
-                store.vault.clear()
+                store.vault.clearAsync()
             }
         }
         isSessionReady = true
         stopRelockCountdown()
+        _unlockCountdown.value = null
         _ui.update {
             it.copy(
                 doorState = DoorVisualState.LOCKED,
-                unlockCountdown = null,
                 selectedDeviceId = result.devices.firstOrNull()?.deviceId,
                 showLogin = false,
                 loginNotice = null,
@@ -430,16 +699,16 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         showToast("登录成功，已同步 ${result.devices.size} 把门锁", ToastStyle.SUCCESS)
-        scheduleUtilitiesRefresh()
+        triggerUtilitiesRefresh(silent = true)
     }
 
     fun setDemoMode(enabled: Boolean) {
         stopRelockCountdown()
+        _unlockCountdown.value = null
         store.setDemoMode(enabled)
         _ui.update {
             it.copy(
                 doorState = DoorVisualState.LOCKED,
-                unlockCountdown = null,
                 selectedDeviceId = store.current.activeDevices.firstOrNull()?.deviceId,
                 lastOperationText = null
             )
@@ -449,13 +718,16 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
 
     fun signOut() {
         client.reset()
+        swae.clearCache()
         isSessionReady = false
+        h5ConfigFetchedAtMillis = 0L
+        lastSilentUtilitiesTriggerAtMillis = 0L
         stopRelockCountdown()
+        _unlockCountdown.value = null
         store.signOut()
         _ui.update {
             it.copy(
                 doorState = DoorVisualState.LOCKED,
-                unlockCountdown = null,
                 selectedDeviceId = null,
                 utilityConfig = null,
                 utilitiesError = null,
@@ -466,6 +738,7 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun openLogin(notice: String? = null) {
+        _loginAction.update { it.copy(errorMessage = null) }
         _ui.update { it.copy(showLogin = true, loginNotice = notice) }
     }
 
@@ -493,49 +766,70 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
         store.deleteHistory(id)
     }
 
+    /**
+     * 统一协调冷启动与切回前台的会话预热及水电刷新，避免 init 与 onResume 重复触发。
+     */
     fun onForeground() {
         if (!store.current.isLoggedIn) return
-        if (!isSessionReady || client.isH5SessionStale(10 * 60 * 1000L)) {
-            viewModelScope.launch {
-                runCatching { prepareSession() }
+        viewModelScope.launch {
+            val needSession = !isSessionReady || client.isH5SessionStale(10 * 60 * 1000L)
+            if (needSession) {
+                val prepared = runCatching { prepareSession(fetchDevicesOnResume = true) }.isSuccess
+                if (!prepared && !store.current.outid.isNullOrEmpty()) {
+                    triggerUtilitiesRefresh(silent = true)
+                }
+            } else if (!store.current.outid.isNullOrEmpty() && store.current.roomDetail == null) {
+                triggerUtilitiesRefresh(silent = true)
             }
         }
     }
 
-    private suspend fun <T> withSessionRetry(operation: suspend () -> T): T {
-        prepareSession()
+    private suspend fun <T> withSessionRetry(
+        fetchDevicesOnResume: Boolean = true,
+        operation: suspend () -> T
+    ): T {
+        prepareSession(fetchDevicesOnResume = fetchDevicesOnResume)
         return try {
             operation()
         } catch (e: WMXYError.InvalidSession) {
             isSessionReady = false
-            prepareSession(forceRefresh = true)
+            prepareSession(forceRefresh = true, fetchDevicesOnResume = fetchDevicesOnResume)
             operation()
         } catch (e: WMXYError.MissingParams) {
             isSessionReady = false
-            prepareSession(forceRefresh = true)
+            prepareSession(forceRefresh = true, fetchDevicesOnResume = fetchDevicesOnResume)
             operation()
         }
     }
 
-    private suspend fun prepareSession(forceRefresh: Boolean = false) {
+    private suspend fun prepareSession(
+        forceRefresh: Boolean = false,
+        fetchDevicesOnResume: Boolean = true
+    ) {
         if (!store.current.isLoggedIn) return
         sessionMutex.withLock {
             if (!forceRefresh && isSessionReady && !client.isH5SessionStale()) return
             val cached = store.current.sessionId
             if (!cached.isNullOrEmpty()) {
                 try {
-                    val result = client.resume(cached, store.current.phone ?: "")
+                    val result = client.resume(
+                        sessionId = cached,
+                        phone = store.current.phone ?: "",
+                        fetchDevices = fetchDevicesOnResume
+                    )
                     isSessionReady = true
-                    store.applyLogin(result)
-                    scheduleUtilitiesRefresh()
+                    store.applyLogin(result, preserveDevicesIfEmpty = !fetchDevicesOnResume)
+                    triggerUtilitiesRefresh(silent = true)
                     return
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: WMXYError.Network) {
                     throw e
                 } catch (_: Throwable) {
                     isSessionReady = false
                 }
             }
-            val savedToken = store.vault.loadToken()
+            val savedToken = store.vault.loadTokenAsync()
             val currentPhone = store.current.phone
             if (savedToken != null &&
                 savedToken.token.isNotEmpty() &&
@@ -551,16 +845,17 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
                     )
                     isSessionReady = true
                     store.applyLogin(result)
-                    scheduleUtilitiesRefresh()
+                    triggerUtilitiesRefresh(silent = true)
                     return
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: WMXYError.Network) {
                     throw e
                 } catch (_: Throwable) {
                     isSessionReady = false
                 }
             }
-            val creds = if (store.current.rememberCredentials) store.vault.load() else null
-            val currentPhone = store.current.phone
+            val creds = if (store.current.rememberCredentials) store.vault.loadAsync() else null
             if (creds == null || creds.password.isEmpty() ||
                 (!currentPhone.isNullOrEmpty() && creds.phone != currentPhone)
             ) {
@@ -569,7 +864,7 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
             val result = client.loginPassword(creds.phone, creds.password, store.current.deviceId)
             isSessionReady = true
             store.applyLogin(result)
-            scheduleUtilitiesRefresh()
+            triggerUtilitiesRefresh(silent = true)
         }
     }
 

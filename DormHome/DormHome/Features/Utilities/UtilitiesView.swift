@@ -30,8 +30,8 @@ struct ModuleDestinationView: View {
 // MARK: - 生活 Tab
 
 struct LifeView: View {
-    @EnvironmentObject private var store: DormStore
-    @EnvironmentObject private var model: DormAppModel
+    @Environment(DormStore.self) private var store
+    @Environment(DormAppModel.self) private var model
 
     /// 生活页顶部已完整呈现水电，下方仅展示其他已开启的服务模块。
     private var otherModules: [DormServiceModule] {
@@ -41,24 +41,21 @@ struct LifeView: View {
 
     var body: some View {
         NavigationStack {
-            ZStack {
-                AmbientBackgroundView(state: model.doorState)
-
-                ScrollView {
-                    VStack(spacing: AppTheme.moduleSpacing) {
-                        header
-                        UtilitiesContent(showRoomBar: true)
-                        if !otherModules.isEmpty {
-                            modulesSection
-                        }
+            ScrollView {
+                VStack(spacing: AppTheme.moduleSpacing) {
+                    header
+                    UtilitiesContent(showRoomBar: true)
+                    if !otherModules.isEmpty {
+                        modulesSection
                     }
-                    .padding(.horizontal, AppTheme.screenPadding)
-                    .padding(.top, 8)
-                    .padding(.bottom, 56)
                 }
-                .scrollIndicators(.hidden)
-                .scrollEdgeEffectStyle(.soft, for: .top)
+                .padding(.horizontal, AppTheme.screenPadding)
+                .padding(.top, 8)
+                .padding(.bottom, 56)
             }
+            .scrollIndicators(.hidden)
+            .scrollEdgeEffectStyle(.soft, for: .top)
+            .containerBackground(.clear, for: .navigation)
             .navigationDestination(for: DormServiceModule.self) { module in
                 ModuleDestinationView(module: module)
             }
@@ -129,21 +126,16 @@ struct LifeView: View {
 // MARK: - 水电费独立页面
 
 struct UtilitiesView: View {
-    @EnvironmentObject private var model: DormAppModel
-
     var body: some View {
-        ZStack {
-            AmbientBackgroundView(state: model.doorState)
-
-            ScrollView {
-                UtilitiesContent(showRoomBar: true)
-                    .padding(.horizontal, AppTheme.screenPadding)
-                    .padding(.top, 8)
-                    .padding(.bottom, 56)
-            }
-            .scrollIndicators(.hidden)
-            .scrollEdgeEffectStyle(.soft, for: .top)
+        ScrollView {
+            UtilitiesContent(showRoomBar: true)
+                .padding(.horizontal, AppTheme.screenPadding)
+                .padding(.top, 8)
+                .padding(.bottom, 56)
         }
+        .scrollIndicators(.hidden)
+        .scrollEdgeEffectStyle(.soft, for: .top)
+        .containerBackground(.clear, for: .navigation)
         .navigationTitle("水电费")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
@@ -154,8 +146,8 @@ struct UtilitiesView: View {
 // MARK: - 水电内容
 
 struct UtilitiesContent: View {
-    @EnvironmentObject private var store: DormStore
-    @EnvironmentObject private var model: DormAppModel
+    @Environment(DormStore.self) private var store
+    @Environment(DormAppModel.self) private var model
 
     var showRoomBar: Bool = true
 
@@ -204,8 +196,8 @@ struct UtilitiesContent: View {
         }
         .sheet(isPresented: $showRoomPicker) {
             RoomPickerSheetView()
-                .environmentObject(store)
-                .environmentObject(model)
+                .environment(store)
+                .environment(model)
         }
         .onChange(of: detail?.roomVerify) { _, _ in
             selectedMeterID = nil
@@ -487,16 +479,10 @@ struct UtilitiesContent: View {
     }
 
     private var demoUsagePoints: [SWAEDailyUsage] {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "MM-dd"
-        let weekFormatter = DateFormatter()
-        weekFormatter.locale = Locale(identifier: "zh_CN")
-        weekFormatter.dateFormat = "EEE"
-        return store.electricityUsage.map {
+        store.electricityUsage.map {
             SWAEDailyUsage(
-                dateText: formatter.string(from: $0.date),
-                weekday: weekFormatter.string(from: $0.date),
+                dateText: DormFormatters.monthDayDash.string(from: $0.date),
+                weekday: DormFormatters.shortWeekday.string(from: $0.date),
                 use: $0.kwh
             )
         }
@@ -1014,23 +1000,20 @@ private extension Double {
 // MARK: - 空调控温扩展位
 
 struct ClimateControlView: View {
-    @EnvironmentObject private var model: DormAppModel
+    @Environment(DormAppModel.self) private var model
     @State private var mode = "制冷"
 
     var body: some View {
-        ZStack {
-            AmbientBackgroundView(state: model.doorState)
-
-            ScrollView {
-                VStack(spacing: AppTheme.moduleSpacing) {
-                    climateCard
-                }
-                .padding(.horizontal, AppTheme.screenPadding)
-                .padding(.top, 12)
-                .padding(.bottom, 56)
+        ScrollView {
+            VStack(spacing: AppTheme.moduleSpacing) {
+                climateCard
             }
-            .scrollIndicators(.hidden)
+            .padding(.horizontal, AppTheme.screenPadding)
+            .padding(.top, 12)
+            .padding(.bottom, 56)
         }
+        .scrollIndicators(.hidden)
+        .containerBackground(.clear, for: .navigation)
         .navigationTitle("空调控温")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
@@ -1129,23 +1112,19 @@ struct ClimateControlView: View {
 // MARK: - 校园一卡通扩展位
 
 struct CampusCardView: View {
-    @EnvironmentObject private var store: DormStore
-    @EnvironmentObject private var model: DormAppModel
+    @Environment(DormStore.self) private var store
 
     var body: some View {
-        ZStack {
-            AmbientBackgroundView(state: model.doorState)
-
-            ScrollView {
-                VStack(spacing: AppTheme.moduleSpacing) {
-                    cardVisual
-                }
-                .padding(.horizontal, AppTheme.screenPadding)
-                .padding(.top, 12)
-                .padding(.bottom, 56)
+        ScrollView {
+            VStack(spacing: AppTheme.moduleSpacing) {
+                cardVisual
             }
-            .scrollIndicators(.hidden)
+            .padding(.horizontal, AppTheme.screenPadding)
+            .padding(.top, 12)
+            .padding(.bottom, 56)
         }
+        .scrollIndicators(.hidden)
+        .containerBackground(.clear, for: .navigation)
         .navigationTitle("校园一卡通")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)

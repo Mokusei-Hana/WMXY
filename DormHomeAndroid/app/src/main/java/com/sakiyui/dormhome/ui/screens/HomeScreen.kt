@@ -1,16 +1,13 @@
 package com.sakiyui.dormhome.ui.screens
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -29,19 +26,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Battery4Bar
-import androidx.compose.material.icons.rounded.BatteryAlert
-import androidx.compose.material.icons.rounded.BatteryFull
-import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.DoorFront
-import androidx.compose.material.icons.rounded.GridView
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.LockOpen
-import androidx.compose.material.icons.rounded.PersonAddAlt1
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.SyncLock
-import androidx.compose.material.icons.rounded.UnfoldMore
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -59,6 +43,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -72,6 +57,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.sakiyui.dormhome.core.modules.DormServiceModule
 import com.sakiyui.dormhome.core.modules.ModuleRegistry
 import com.sakiyui.dormhome.core.network.DoorDevice
@@ -82,7 +68,9 @@ import com.sakiyui.dormhome.core.viewmodel.DoorVisualState
 import com.sakiyui.dormhome.core.viewmodel.DormAppViewModel
 import com.sakiyui.dormhome.ui.components.DormCard
 import com.sakiyui.dormhome.ui.components.SectionHeader
+import com.sakiyui.dormhome.ui.icons.DormIcons
 import com.sakiyui.dormhome.ui.theme.DormTheme
+import kotlinx.coroutines.flow.StateFlow
 import java.time.LocalTime
 
 @Composable
@@ -152,6 +140,7 @@ fun HomeScreen(
         DoorHeroCard(
             persisted = persisted,
             ui = ui,
+            countdownFlow = viewModel.unlockCountdown,
             device = viewModel.selectedDevice(persisted),
             onOpenLogin = {
                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -191,7 +180,7 @@ fun HomeScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.GridView,
+                            imageVector = DormIcons.GridView,
                             contentDescription = null,
                             tint = colors.textSecondary,
                             modifier = Modifier.size(26.dp)
@@ -272,7 +261,7 @@ private fun AccountStatusPill(
                 }
                 else -> {
                     Icon(
-                        imageVector = Icons.Rounded.PersonAddAlt1,
+                        imageVector = DormIcons.PersonAddAlt1,
                         contentDescription = null,
                         tint = colors.actionBlue,
                         modifier = Modifier.size(14.dp)
@@ -286,7 +275,7 @@ private fun AccountStatusPill(
                 }
             }
             Icon(
-                imageVector = Icons.Rounded.ChevronRight,
+                imageVector = DormIcons.ChevronRight,
                 contentDescription = null,
                 tint = colors.textTertiary,
                 modifier = Modifier.size(14.dp)
@@ -299,6 +288,7 @@ private fun AccountStatusPill(
 private fun DoorHeroCard(
     persisted: PersistedState,
     ui: AppUiState,
+    countdownFlow: StateFlow<Int?>,
     device: DoorDevice?,
     onOpenLogin: () -> Unit,
     onRefresh: () -> Unit,
@@ -346,7 +336,7 @@ private fun DoorHeroCard(
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
-                                    imageVector = Icons.Rounded.DoorFront,
+                                    imageVector = DormIcons.DoorFront,
                                     contentDescription = null,
                                     tint = colors.actionBlue,
                                     modifier = Modifier.size(36.dp)
@@ -390,7 +380,7 @@ private fun DoorHeroCard(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = Icons.Rounded.Lock,
+                                imageVector = DormIcons.Lock,
                                 contentDescription = null,
                                 tint = colors.textSecondary,
                                 modifier = Modifier.size(32.dp)
@@ -469,7 +459,7 @@ private fun DoorHeroCard(
                                 if (persisted.activeDevices.size > 1) {
                                     Spacer(Modifier.width(4.dp))
                                     Icon(
-                                        imageVector = Icons.Rounded.UnfoldMore,
+                                        imageVector = DormIcons.UnfoldMore,
                                         contentDescription = "切换门锁",
                                         tint = colors.textSecondary,
                                         modifier = Modifier.size(18.dp)
@@ -519,9 +509,9 @@ private fun DoorHeroCard(
                                     Text("·", color = colors.textTertiary, fontSize = 12.sp)
                                     Icon(
                                         imageVector = when {
-                                            bat >= 75 -> Icons.Rounded.BatteryFull
-                                            bat >= 25 -> Icons.Rounded.Battery4Bar
-                                            else -> Icons.Rounded.BatteryAlert
+                                            bat >= 75 -> DormIcons.BatteryFull
+                                            bat >= 25 -> DormIcons.Battery4Bar
+                                            else -> DormIcons.BatteryAlert
                                         },
                                         contentDescription = null,
                                         tint = if (bat < 20) colors.warningAmber else colors.textSecondary,
@@ -554,7 +544,7 @@ private fun DoorHeroCard(
                                     )
                                 } else {
                                     Icon(
-                                        imageVector = Icons.Rounded.Refresh,
+                                        imageVector = DormIcons.Refresh,
                                         contentDescription = "刷新门锁",
                                         tint = colors.textPrimary,
                                         modifier = Modifier.size(18.dp)
@@ -566,20 +556,12 @@ private fun DoorHeroCard(
 
                     Spacer(Modifier.height(16.dp))
 
-                    // 核心交互锁芯圆盘
-                    val totalSec = maxOf(1, persisted.autoRelockSeconds)
-                    val progress = ui.unlockCountdown?.let { 1f - it.toFloat() / totalSec.toFloat() } ?: 0f
-                    val statusLabel = when (ui.doorState) {
-                        DoorVisualState.LOCKED -> "轻触开锁"
-                        DoorVisualState.UNLOCKING -> "开锁中…"
-                        DoorVisualState.UNLOCKED -> ui.unlockCountdown?.let { "已开锁 · ${it}s" } ?: "已开锁"
-                    }
-
-                    TactileLockDial(
+                    // 核心交互锁芯圆盘（局部收集倒计时流，隔离每秒重组范围）
+                    LockDialCountdownHost(
                         doorState = ui.doorState,
                         accent = accent,
-                        statusLabel = statusLabel,
-                        relockProgress = progress,
+                        totalRelockSeconds = maxOf(1, persisted.autoRelockSeconds),
+                        countdownFlow = countdownFlow,
                         enabled = !(ui.isBusy && ui.doorState == DoorVisualState.UNLOCKING),
                         onClick = onToggleDoor
                     )
@@ -601,7 +583,7 @@ private fun DoorHeroCard(
                             colors = ButtonDefaults.buttonColors(containerColor = accent)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.LockOpen,
+                                imageVector = DormIcons.LockOpen,
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp)
                             )
@@ -629,7 +611,7 @@ private fun DoorHeroCard(
                             )
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Lock,
+                                imageVector = DormIcons.Lock,
                                 contentDescription = null,
                                 modifier = Modifier.size(17.dp)
                             )
@@ -668,6 +650,33 @@ private fun DoorHeroCard(
 }
 
 @Composable
+private fun LockDialCountdownHost(
+    doorState: DoorVisualState,
+    accent: Color,
+    totalRelockSeconds: Int,
+    countdownFlow: StateFlow<Int?>,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val countdown by countdownFlow.collectAsStateWithLifecycle()
+    val progress = countdown?.let { 1f - it.toFloat() / totalRelockSeconds.toFloat() } ?: 0f
+    val statusLabel = when (doorState) {
+        DoorVisualState.LOCKED -> "轻触开锁"
+        DoorVisualState.UNLOCKING -> "开锁中…"
+        DoorVisualState.UNLOCKED -> countdown?.let { "已开锁 · ${it}s" } ?: "已开锁"
+    }
+
+    TactileLockDial(
+        doorState = doorState,
+        accent = accent,
+        statusLabel = statusLabel,
+        relockProgress = progress,
+        enabled = enabled,
+        onClick = onClick
+    )
+}
+
+@Composable
 private fun TactileLockDial(
     doorState: DoorVisualState,
     accent: Color,
@@ -677,26 +686,31 @@ private fun TactileLockDial(
     onClick: () -> Unit
 ) {
     val colors = DormTheme.colors
-    val infinite = rememberInfiniteTransition(label = "lockDial")
 
-    val breathScale by infinite.animateFloat(
-        initialValue = 0.985f,
-        targetValue = 1.02f,
-        animationSpec = infiniteRepeatable(tween(2400, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "breath"
-    )
-    val scanAngle by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(1400, easing = LinearEasing)),
-        label = "scan"
-    )
-    val ripplePhase by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(2400, easing = LinearEasing)),
-        label = "ripple"
-    )
+    // LOCKED 静态态完全不启动 InfiniteTransition，实现 0fps 零待机功耗；
+    // 仅在 UNLOCKING / UNLOCKED 活跃态按需创建对应动画。
+    val scanAngle: Float = if (doorState == DoorVisualState.UNLOCKING) {
+        val transition = rememberInfiniteTransition(label = "lockScan")
+        val value by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(tween(1400, easing = LinearEasing)),
+            label = "scan"
+        )
+        value
+    } else 0f
+
+    val ripplePhase: Float = if (doorState == DoorVisualState.UNLOCKED) {
+        val transition = rememberInfiniteTransition(label = "lockRipple")
+        val value by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(2400, easing = LinearEasing)),
+            label = "ripple"
+        )
+        value
+    } else 0f
+
     val animatedProgress by animateFloatAsState(
         targetValue = relockProgress.coerceIn(0f, 1f),
         animationSpec = tween(250),
@@ -707,86 +721,94 @@ private fun TactileLockDial(
         modifier = Modifier.size(184.dp),
         contentAlignment = Alignment.Center
     ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val center = Offset(size.width / 2f, size.height / 2f)
-            val outerR = size.minDimension / 2f
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .drawWithCache {
+                    val center = Offset(size.width / 2f, size.height / 2f)
+                    val outerR = size.minDimension / 2f
+                    val glowBrush = Brush.radialGradient(
+                        colors = listOf(accent.copy(alpha = 0.26f), accent.copy(alpha = 0.04f), Color.Transparent),
+                        center = center,
+                        radius = outerR
+                    )
+                    val outerRingRadius = outerR - 8.dp.toPx()
+                    val innerStaticRadius = outerR - 14.dp.toPx()
+                    val thinStroke = Stroke(width = 1.dp.toPx())
+                    val ringStroke = Stroke(width = 1.5.dp.toPx())
+                    val unlockTrackInset = 10.dp.toPx()
+                    val unlockTrackSize = Size(size.width - unlockTrackInset * 2, size.height - unlockTrackInset * 2)
+                    val unlockTrackStroke = Stroke(width = 3.dp.toPx())
+                    val unlockArcStroke = Stroke(width = 3.5.dp.toPx(), cap = StrokeCap.Round)
+                    val progressInset = 8.dp.toPx()
+                    val progressSize = Size(size.width - progressInset * 2, size.height - progressInset * 2)
+                    val progressTrackStroke = Stroke(width = 3.5.dp.toPx())
+                    val rippleBase = outerR - 22.dp.toPx()
+                    val rippleSpan = 16.dp.toPx()
 
-            // 柔和环境光晕
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(accent.copy(alpha = 0.26f), accent.copy(alpha = 0.04f), Color.Transparent),
-                    center = center,
-                    radius = outerR
-                ),
-                radius = outerR,
-                center = center
-            )
+                    onDrawBehind {
+                        drawCircle(brush = glowBrush, radius = outerR, center = center)
+                        drawCircle(
+                            color = accent.copy(alpha = 0.16f),
+                            radius = outerRingRadius,
+                            center = center,
+                            style = thinStroke
+                        )
 
-            // 静态外环
-            drawCircle(
-                color = accent.copy(alpha = 0.16f),
-                radius = outerR - 8.dp.toPx(),
-                center = center,
-                style = Stroke(width = 1.dp.toPx())
-            )
-
-            when (doorState) {
-                DoorVisualState.LOCKED -> {
-                    drawCircle(
-                        color = accent.copy(alpha = 0.14f),
-                        radius = (outerR - 14.dp.toPx()) * breathScale,
-                        center = center,
-                        style = Stroke(width = 1.5.dp.toPx())
-                    )
+                        when (doorState) {
+                            DoorVisualState.LOCKED -> {
+                                drawCircle(
+                                    color = accent.copy(alpha = 0.14f),
+                                    radius = innerStaticRadius,
+                                    center = center,
+                                    style = ringStroke
+                                )
+                            }
+                            DoorVisualState.UNLOCKING -> {
+                                drawCircle(
+                                    color = accent.copy(alpha = 0.12f),
+                                    radius = unlockTrackSize.width / 2f,
+                                    center = center,
+                                    style = unlockTrackStroke
+                                )
+                                drawArc(
+                                    color = accent,
+                                    startAngle = scanAngle,
+                                    sweepAngle = 86f,
+                                    useCenter = false,
+                                    topLeft = Offset(unlockTrackInset, unlockTrackInset),
+                                    size = unlockTrackSize,
+                                    style = unlockArcStroke
+                                )
+                            }
+                            DoorVisualState.UNLOCKED -> {
+                                drawCircle(
+                                    color = accent.copy(alpha = 0.14f),
+                                    radius = progressSize.width / 2f,
+                                    center = center,
+                                    style = progressTrackStroke
+                                )
+                                drawArc(
+                                    color = accent,
+                                    startAngle = -90f,
+                                    sweepAngle = 360f * animatedProgress,
+                                    useCenter = false,
+                                    topLeft = Offset(progressInset, progressInset),
+                                    size = progressSize,
+                                    style = unlockArcStroke
+                                )
+                                val rippleR = rippleBase + rippleSpan * ripplePhase
+                                drawCircle(
+                                    color = accent.copy(alpha = 0.24f * (1f - ripplePhase)),
+                                    radius = rippleR,
+                                    center = center,
+                                    style = ringStroke
+                                )
+                            }
+                        }
+                    }
                 }
-                DoorVisualState.UNLOCKING -> {
-                    val arcInset = 10.dp.toPx()
-                    val arcSize = Size(size.width - arcInset * 2, size.height - arcInset * 2)
-                    drawCircle(
-                        color = accent.copy(alpha = 0.12f),
-                        radius = arcSize.width / 2f,
-                        center = center,
-                        style = Stroke(width = 3.dp.toPx())
-                    )
-                    drawArc(
-                        color = accent,
-                        startAngle = scanAngle,
-                        sweepAngle = 86f,
-                        useCenter = false,
-                        topLeft = Offset(arcInset, arcInset),
-                        size = arcSize,
-                        style = Stroke(width = 3.5.dp.toPx(), cap = StrokeCap.Round)
-                    )
-                }
-                DoorVisualState.UNLOCKED -> {
-                    val arcInset = 8.dp.toPx()
-                    val arcSize = Size(size.width - arcInset * 2, size.height - arcInset * 2)
-                    drawCircle(
-                        color = accent.copy(alpha = 0.14f),
-                        radius = arcSize.width / 2f,
-                        center = center,
-                        style = Stroke(width = 3.5.dp.toPx())
-                    )
-                    drawArc(
-                        color = accent,
-                        startAngle = -90f,
-                        sweepAngle = 360f * animatedProgress,
-                        useCenter = false,
-                        topLeft = Offset(arcInset, arcInset),
-                        size = arcSize,
-                        style = Stroke(width = 3.5.dp.toPx(), cap = StrokeCap.Round)
-                    )
-                    // 脉冲扩散圈
-                    val rippleR = (outerR - 22.dp.toPx()) + 16.dp.toPx() * ripplePhase
-                    drawCircle(
-                        color = accent.copy(alpha = 0.24f * (1f - ripplePhase)),
-                        radius = rippleR,
-                        center = center,
-                        style = Stroke(width = 1.5.dp.toPx())
-                    )
-                }
-            }
-        }
+        )
 
         // 中央可点按圆形按钮
         Surface(
@@ -815,9 +837,9 @@ private fun TactileLockDial(
                 ) {
                     Icon(
                         imageVector = when (doorState) {
-                            DoorVisualState.LOCKED -> Icons.Rounded.Lock
-                            DoorVisualState.UNLOCKING -> Icons.Rounded.SyncLock
-                            DoorVisualState.UNLOCKED -> Icons.Rounded.LockOpen
+                            DoorVisualState.LOCKED -> DormIcons.Lock
+                            DoorVisualState.UNLOCKING -> DormIcons.SyncLock
+                            DoorVisualState.UNLOCKED -> DormIcons.LockOpen
                         },
                         contentDescription = statusLabel,
                         tint = accent,
@@ -925,7 +947,7 @@ private fun ServiceTileCard(
                     }
                 } else {
                     Icon(
-                        imageVector = Icons.Rounded.ChevronRight,
+                        imageVector = DormIcons.ChevronRight,
                         contentDescription = null,
                         tint = colors.textTertiary,
                         modifier = Modifier.size(16.dp)

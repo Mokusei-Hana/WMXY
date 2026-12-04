@@ -1,10 +1,11 @@
 package com.sakiyui.dormhome.core.network
 
 import com.sakiyui.dormhome.core.crypto.WMXYCrypto
+import com.sakiyui.dormhome.core.network.SharedHttpClient.executeCancellable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -22,7 +23,6 @@ import java.net.URLDecoder
 import java.security.PrivateKey
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 
 /**
  * 完美校园远程开门客户端，链路严格对齐 wanxiao_door.py 与 iOS WMXYClient.swift：
@@ -54,16 +54,9 @@ class WMXYClient {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val cookieJar = InMemoryCookieJar()
 
-    private val appClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .build()
+    private val appClient: OkHttpClient = SharedHttpClient.base
 
-    private val h5Client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+    private val h5Client: OkHttpClient = SharedHttpClient.base.newBuilder()
         .cookieJar(cookieJar)
         .followRedirects(false)
         .followSslRedirects(false)
@@ -202,23 +195,28 @@ class WMXYClient {
         completeLogin(phone, refreshedToken ?: token, refreshedUserId ?: userId)
     }
 
-    suspend fun resume(sessionId: String, phone: String): WMXYLoginResult =
+    suspend fun resume(
+        sessionId: String,
+        phone: String,
+        fetchDevices: Boolean = true
+    ): WMXYLoginResult =
         withContext(Dispatchers.IO) {
             this@WMXYClient.sessionId = sessionId
             this@WMXYClient.appKey = null
-            completeLogin(phone)
+            completeLogin(phone, fetchDevices = fetchDevices)
         }
 
-    private fun completeLogin(
+    private suspend fun completeLogin(
         phone: String,
         loginToken: String? = null,
-        userId: String? = null
+        userId: String? = null,
+        fetchDevices: Boolean = true
     ): WMXYLoginResult {
         val sid = sessionId ?: throw WMXYError.InvalidSession
         openH5Session()
         val (resolvedOutId, resolvedName) = loginCheck()
         postAuth()
-        val devices = fetchDevices()
+        val devices = if (fetchDevices) fetchDevices() else emptyList()
         return WMXYLoginResult(
             sessionId = sid,
             outid = resolvedOutId,
@@ -268,7 +266,7 @@ class WMXYClient {
 
     // MARK: - ① RSA 密钥交换
 
-    private fun exchangeSecret() {
+    private suspend fun exchangeSecret() {
         val keyPair = try {
             WMXYCrypto.generateRSAKeyPair(1024)
         } catch (e: Exception) {
@@ -306,7 +304,7 @@ class WMXYClient {
 
     // MARK: - ② 签名请求
 
-    private fun postSigned(path: String, args: JsonObject): JsonObject {
+    private suspend fun postSigned(path: String, args: JsonObject): JsonObject {
         val sid = sessionId ?: throw WMXYError.InvalidSession
         val key = appKey ?: throw WMXYError.InvalidSession
         val encrypted = WMXYCrypto.des3EncryptBase64(args.toString(), key)
@@ -333,7 +331,7 @@ class WMXYClient {
 
     // MARK: - ③ H5 授权重定向
 
-    private fun openH5Session() {
+    private suspend fun openH5Session() {
         val sid = sessionId ?: throw WMXYError.InvalidSession
         cookieJar.clear()
 
@@ -375,7 +373,7 @@ class WMXYClient {
 
     // MARK: - ④ loginCheck
 
-    private fun loginCheck(): Pair<String, String?> {
+    private suspend fun loginCheck(): Pair<String, String?> {
         val params = extractParams(finalUrl)
         if (params.isNullOrEmpty()) throw WMXYError.MissingParams
 
@@ -426,13 +424,13 @@ class WMXYClient {
 
     // MARK: - ⑤⑥⑦ H5 业务
 
-    private fun postAuth() {
+    private suspend fun postAuth() {
         val uid = outid ?: throw WMXYError.InvalidSession
         invoke("postAuth", buildJsonObject { put("userId", uid) })
         lastH5ActivityAtMillis = System.currentTimeMillis()
     }
 
-    private fun fetchDevices(): List<DoorDevice> {
+    private suspend fun fetchDevices(): List<DoorDevice> {
         val uid = outid ?: throw WMXYError.InvalidSession
         val response = invoke(
             "pageList",
@@ -480,7 +478,7 @@ class WMXYClient {
         throw WMXYError.Server(message)
     }
 
-    private fun invoke(method: String, requestData: JsonObject): JsonObject? {
+    private suspend fun invoke(method: String, requestData: JsonObject): JsonObject? {
         val uid = outid
         val mergedData = buildJsonObject {
             for ((k, v) in requestData) put(k, v)
@@ -522,9 +520,9 @@ class WMXYClient {
             .build()
     }
 
-    private fun perform(request: Request, client: OkHttpClient): Pair<ByteArray, Int> {
+    private suspend fun perform(request: Request, client: OkHttpClient): Pair<ByteArray, Int> {
         try {
-            client.newCall(request).execute().use { response ->
+            client.executeCancellable(request).use { response ->
                 val code = response.code
                 if (code !in 200..299) {
                     throw WMXYError.Network("HTTP $code")
@@ -532,6 +530,8 @@ class WMXYClient {
                 val bytes = response.body?.bytes() ?: ByteArray(0)
                 return bytes to code
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: WMXYError) {
             throw e
         } catch (e: Exception) {
@@ -539,9 +539,9 @@ class WMXYClient {
         }
     }
 
-    private fun performForRedirect(request: Request, client: OkHttpClient): Triple<ByteArray, Int, String?> {
+    private suspend fun performForRedirect(request: Request, client: OkHttpClient): Triple<ByteArray, Int, String?> {
         try {
-            client.newCall(request).execute().use { response ->
+            client.executeCancellable(request).use { response ->
                 val code = response.code
                 if (code !in 200..399) {
                     throw WMXYError.Network("HTTP $code")
@@ -550,6 +550,8 @@ class WMXYClient {
                 val bytes = response.body?.bytes() ?: ByteArray(0)
                 return Triple(bytes, code, location)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: WMXYError) {
             throw e
         } catch (e: Exception) {

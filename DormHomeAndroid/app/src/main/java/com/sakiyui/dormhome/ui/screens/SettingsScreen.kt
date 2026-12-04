@@ -20,19 +20,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Logout
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.BrightnessAuto
-import androidx.compose.material.icons.rounded.DarkMode
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.DoorFront
-import androidx.compose.material.icons.rounded.Key
-import androidx.compose.material.icons.rounded.LightMode
-import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material.icons.rounded.Remove
-import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -67,6 +54,7 @@ import com.sakiyui.dormhome.core.storage.ThemeMode
 import com.sakiyui.dormhome.core.viewmodel.AppUiState
 import com.sakiyui.dormhome.core.viewmodel.DormAppViewModel
 import com.sakiyui.dormhome.ui.components.DormCard
+import com.sakiyui.dormhome.ui.icons.DormIcons
 import com.sakiyui.dormhome.ui.theme.DormTheme
 
 @Composable
@@ -147,7 +135,7 @@ fun SettingsScreen(
                             fontWeight = FontWeight.Bold
                         )
                     } else {
-                        Icon(Icons.Rounded.Person, null, tint = Color.White, modifier = Modifier.size(22.dp))
+                        Icon(DormIcons.Person, null, tint = Color.White, modifier = Modifier.size(22.dp))
                     }
                 }
 
@@ -201,9 +189,9 @@ fun SettingsScreen(
                 ThemeMode.entries.forEach { mode ->
                     val selected = persisted.themeMode == mode
                     val icon = when (mode) {
-                        ThemeMode.SYSTEM -> Icons.Rounded.BrightnessAuto
-                        ThemeMode.LIGHT -> Icons.Rounded.LightMode
-                        ThemeMode.DARK -> Icons.Rounded.DarkMode
+                        ThemeMode.SYSTEM -> DormIcons.BrightnessAuto
+                        ThemeMode.LIGHT -> DormIcons.LightMode
+                        ThemeMode.DARK -> DormIcons.DarkMode
                     }
                     Surface(
                         modifier = Modifier
@@ -235,14 +223,14 @@ fun SettingsScreen(
         // 门锁与体验
         SettingsGroup(title = "门锁与体验") {
             SettingsRow(
-                icon = Icons.Rounded.Timer,
+                icon = DormIcons.Timer,
                 tint = colors.warningAmber,
                 title = "自动上锁倒计时",
                 subtitle = "开锁后自动恢复上锁状态"
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     StepCircleButton(
-                        icon = Icons.Rounded.Remove,
+                        icon = DormIcons.Remove,
                         enabled = persisted.autoRelockSeconds > 10,
                         onClick = { viewModel.setAutoRelockSeconds(persisted.autoRelockSeconds - 5) }
                     )
@@ -253,7 +241,7 @@ fun SettingsScreen(
                         fontWeight = FontWeight.SemiBold
                     )
                     StepCircleButton(
-                        icon = Icons.Rounded.Add,
+                        icon = DormIcons.Add,
                         enabled = persisted.autoRelockSeconds < 60,
                         onClick = { viewModel.setAutoRelockSeconds(persisted.autoRelockSeconds + 5) }
                     )
@@ -264,7 +252,7 @@ fun SettingsScreen(
 
             if (persisted.isLoggedIn) {
                 SettingsRow(
-                    icon = Icons.Rounded.DoorFront,
+                    icon = DormIcons.DoorFront,
                     tint = colors.actionBlue,
                     title = "门锁列表",
                     subtitle = "${persisted.devices.size} 把可用门锁"
@@ -284,7 +272,7 @@ fun SettingsScreen(
                 }
             } else {
                 SettingsRow(
-                    icon = Icons.Rounded.AutoAwesome,
+                    icon = DormIcons.AutoAwesome,
                     tint = colors.waterBlue,
                     title = "演示模式",
                     subtitle = "未登录时预览模拟门锁与水电"
@@ -353,7 +341,7 @@ fun SettingsScreen(
         // 账号与数据
         SettingsGroup(title = "账号与数据") {
             SettingsRow(
-                icon = Icons.Rounded.Key,
+                icon = DormIcons.Key,
                 tint = colors.campusPurple,
                 title = "记住登录状态",
                 subtitle = "免去每次重新输入密码"
@@ -381,7 +369,7 @@ fun SettingsScreen(
                     color = colors.dangerRed.copy(alpha = 0.12f)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
-                        Icon(Icons.Rounded.DeleteOutline, null, tint = colors.dangerRed, modifier = Modifier.size(16.dp))
+                        Icon(DormIcons.DeleteOutline, null, tint = colors.dangerRed, modifier = Modifier.size(16.dp))
                     }
                 }
                 Text("清除开门记录", color = colors.dangerRed, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
@@ -405,7 +393,7 @@ fun SettingsScreen(
                         color = colors.dangerRed.copy(alpha = 0.12f)
                     ) {
                         Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.AutoMirrored.Rounded.Logout, null, tint = colors.dangerRed, modifier = Modifier.size(16.dp))
+                            Icon(DormIcons.Logout, null, tint = colors.dangerRed, modifier = Modifier.size(16.dp))
                         }
                     }
                     Text("退出登录", color = colors.dangerRed, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
@@ -429,7 +417,7 @@ fun SettingsScreen(
                         .background(Brush.linearGradient(listOf(Color(0xFF14203A), Color(0xFF0A1626)))),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Rounded.DoorFront, null, tint = colors.actionCyan, modifier = Modifier.size(22.dp))
+                    Icon(DormIcons.DoorFront, null, tint = colors.actionCyan, modifier = Modifier.size(22.dp))
                 }
                 Column {
                     Text("宿享 · DormHome", color = colors.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)

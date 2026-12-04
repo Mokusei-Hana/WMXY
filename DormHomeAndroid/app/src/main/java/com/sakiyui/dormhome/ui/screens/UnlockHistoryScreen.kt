@@ -6,6 +6,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,14 +15,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -48,12 +44,16 @@ import com.sakiyui.dormhome.core.network.UnlockRecord
 import com.sakiyui.dormhome.core.storage.PersistedState
 import com.sakiyui.dormhome.core.viewmodel.DormAppViewModel
 import com.sakiyui.dormhome.ui.components.DormCard
+import com.sakiyui.dormhome.ui.icons.DormIcons
 import com.sakiyui.dormhome.ui.theme.DormTheme
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+
+private val HISTORY_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+private val HISTORY_DAY_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("M月d日 EEEE", Locale.CHINA)
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -83,7 +83,7 @@ fun UnlockHistoryScreen(
                 enabled = history.isNotEmpty()
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.DeleteOutline,
+                    imageVector = DormIcons.DeleteOutline,
                     contentDescription = "清空记录",
                     tint = if (history.isEmpty()) colors.textTertiary else colors.textPrimary
                 )
@@ -111,7 +111,7 @@ fun UnlockHistoryScreen(
                             color = colors.onlineGreen.copy(alpha = 0.14f)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Icon(Icons.Rounded.History, null, tint = colors.onlineGreen, modifier = Modifier.size(30.dp))
+                                Icon(DormIcons.History, null, tint = colors.onlineGreen, modifier = Modifier.size(30.dp))
                             }
                         }
                         Text("暂无开门记录", color = colors.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
@@ -125,47 +125,50 @@ fun UnlockHistoryScreen(
                 }
             }
         } else {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp)
-                    .padding(top = 8.dp, bottom = 36.dp),
+            val autoRelockCount = remember(history) { history.count { it.channel == UnlockChannel.AUTO_RELOCK } }
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 36.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
                 // 概览卡片
-                DormCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 24.dp, elevated = true) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 16.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        SummaryMetric(
-                            value = "${persisted.unlockThisWeekCount}",
-                            label = "本周开锁",
-                            tint = colors.onlineGreen,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Box(Modifier.width(1.dp).height(30.dp).background(colors.cardBorder))
-                        SummaryMetric(
-                            value = "${history.count { it.channel == UnlockChannel.AUTO_RELOCK }}",
-                            label = "自动回锁",
-                            tint = colors.actionBlue,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Box(Modifier.width(1.dp).height(30.dp).background(colors.cardBorder))
-                        SummaryMetric(
-                            value = relativeShortTime(history.first().timestampMillis),
-                            label = "最近操作",
-                            tint = colors.warningAmber,
-                            modifier = Modifier.weight(1f)
-                        )
+                item(key = "summary") {
+                    DormCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 24.dp, elevated = true) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            SummaryMetric(
+                                value = "${persisted.unlockThisWeekCount}",
+                                label = "本周开锁",
+                                tint = colors.onlineGreen,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Box(Modifier.width(1.dp).height(30.dp).background(colors.cardBorder))
+                            SummaryMetric(
+                                value = "$autoRelockCount",
+                                label = "自动回锁",
+                                tint = colors.actionBlue,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Box(Modifier.width(1.dp).height(30.dp).background(colors.cardBorder))
+                            SummaryMetric(
+                                value = relativeShortTime(history.first().timestampMillis),
+                                label = "最近操作",
+                                tint = colors.warningAmber,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
                 }
 
-                // 按日期分组列表
-                groups.forEach { (day, records) ->
+                // 按日期分组懒加载列表
+                items(
+                    items = groups,
+                    key = { (day, _) -> day.toEpochDay() }
+                ) { (day, records) ->
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier
@@ -256,7 +259,7 @@ private fun HistoryRow(
     val timeText = remember(record.timestampMillis) {
         Instant.ofEpochMilli(record.timestampMillis)
             .atZone(ZoneId.systemDefault())
-            .format(DateTimeFormatter.ofPattern("HH:mm"))
+            .format(HISTORY_TIME_FMT)
     }
 
     Row(
@@ -274,7 +277,7 @@ private fun HistoryRow(
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
-                    imageVector = if (record.action == DoorAction.UNLOCK) Icons.Rounded.LockOpen else Icons.Rounded.Lock,
+                    imageVector = if (record.action == DoorAction.UNLOCK) DormIcons.LockOpen else DormIcons.Lock,
                     contentDescription = null,
                     tint = tint,
                     modifier = Modifier.size(16.dp)
@@ -323,7 +326,7 @@ private fun dayTitle(date: LocalDate): String {
     return when (date) {
         today -> "今天"
         today.minusDays(1) -> "昨天"
-        else -> date.format(DateTimeFormatter.ofPattern("M月d日 EEEE", Locale.CHINA))
+        else -> date.format(HISTORY_DAY_FMT)
     }
 }
 

@@ -8,8 +8,8 @@
 import SwiftUI
 
 struct LoginSheetView: View {
-    @EnvironmentObject private var store: DormStore
-    @EnvironmentObject private var model: DormAppModel
+    @Environment(DormStore.self) private var store
+    @Environment(DormAppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
     private enum Mode: String, CaseIterable, Identifiable {
@@ -89,20 +89,41 @@ struct LoginSheetView: View {
         }
     }
 
-    // MARK: - 背景光
+    // MARK: - 背景光（纯径向渐变替代高半径离屏 .blur）
 
     private var sheetGlow: some View {
         GeometryReader { proxy in
             ZStack {
                 Circle()
-                    .fill(AppTheme.actionBlue.opacity(0.10))
-                    .frame(width: 300, height: 300)
-                    .blur(radius: 70)
+                    .fill(
+                        RadialGradient(
+                            stops: [
+                                .init(color: AppTheme.actionBlue.opacity(0.11), location: 0.0),
+                                .init(color: AppTheme.actionBlue.opacity(0.04), location: 0.45),
+                                .init(color: .clear, location: 1.0)
+                            ],
+                            center: .center,
+                            startRadius: 0,
+                            endRadius: 190
+                        )
+                    )
+                    .frame(width: 380, height: 380)
                     .position(x: proxy.size.width * 0.15, y: 90)
+
                 Circle()
-                    .fill(AppTheme.onlineGreen.opacity(0.07))
-                    .frame(width: 260, height: 260)
-                    .blur(radius: 80)
+                    .fill(
+                        RadialGradient(
+                            stops: [
+                                .init(color: AppTheme.onlineGreen.opacity(0.08), location: 0.0),
+                                .init(color: AppTheme.onlineGreen.opacity(0.03), location: 0.45),
+                                .init(color: .clear, location: 1.0)
+                            ],
+                            center: .center,
+                            startRadius: 0,
+                            endRadius: 170
+                        )
+                    )
+                    .frame(width: 340, height: 340)
                     .position(x: proxy.size.width * 0.9, y: proxy.size.height * 0.45)
             }
         }
@@ -547,21 +568,21 @@ private struct FieldShell<Content: View>: View {
 }
 
 private struct LoginSheetPreview: View {
-    @StateObject private var store = DormStore()
-    @StateObject private var model: DormAppModel
+    @State private var store: DormStore
+    @State private var model: DormAppModel
 
     init() {
         let store = DormStore()
-        _store = StateObject(wrappedValue: store)
-        _model = StateObject(wrappedValue: DormAppModel(store: store))
+        _store = State(initialValue: store)
+        _model = State(initialValue: DormAppModel(store: store))
     }
 
     var body: some View {
         Color.clear
             .sheet(isPresented: .constant(true)) {
                 LoginSheetView()
-                    .environmentObject(store)
-                    .environmentObject(model)
+                    .environment(store)
+                    .environment(model)
             }
     }
 }

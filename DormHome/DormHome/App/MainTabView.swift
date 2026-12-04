@@ -14,31 +14,37 @@ enum AppTab: Hashable {
 }
 
 struct MainTabView: View {
-    @EnvironmentObject private var store: DormStore
-    @EnvironmentObject private var model: DormAppModel
+    @Environment(DormStore.self) private var store
+    @Environment(DormAppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        TabView(selection: $model.selectedTab) {
-            Tab("首页", systemImage: "house.fill", value: AppTab.home) {
-                HomeView()
-            }
+        @Bindable var bindableModel = model
 
-            Tab("生活", systemImage: "square.grid.2x2.fill", value: AppTab.life) {
-                LifeView()
-            }
+        ZStack {
+            AmbientBackgroundView(state: model.doorState)
 
-            Tab("设置", systemImage: "gearshape.fill", value: AppTab.settings) {
-                SettingsView()
+            TabView(selection: $bindableModel.selectedTab) {
+                Tab("首页", systemImage: "house.fill", value: AppTab.home) {
+                    HomeView()
+                }
+
+                Tab("生活", systemImage: "square.grid.2x2.fill", value: AppTab.life) {
+                    LifeView()
+                }
+
+                Tab("设置", systemImage: "gearshape.fill", value: AppTab.settings) {
+                    SettingsView()
+                }
             }
-        }
-        .tint(AppTheme.actionBlue)
-        .fontDesign(.rounded)
-        .overlay(alignment: .top) {
-            toastOverlay
-        }
-        .sheet(isPresented: $model.showLogin) {
-            LoginSheetView()
+            .tint(AppTheme.actionBlue)
+            .fontDesign(.rounded)
+            .overlay(alignment: .top) {
+                toastOverlay
+            }
+            .sheet(isPresented: $bindableModel.showLogin) {
+                LoginSheetView()
+            }
         }
     }
 
@@ -81,18 +87,18 @@ struct MainTabView: View {
 }
 
 private struct MainTabViewPreview: View {
-    @StateObject private var store = DormStore()
-    @StateObject private var model: DormAppModel
+    @State private var store: DormStore
+    @State private var model: DormAppModel
 
     init() {
         let store = DormStore()
-        _store = StateObject(wrappedValue: store)
-        _model = StateObject(wrappedValue: DormAppModel(store: store))
+        _store = State(initialValue: store)
+        _model = State(initialValue: DormAppModel(store: store))
     }
 
     var body: some View {
         MainTabView()
-            .environmentObject(store)
-            .environmentObject(model)
+            .environment(store)
+            .environment(model)
     }
 }

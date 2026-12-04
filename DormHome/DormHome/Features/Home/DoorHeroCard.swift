@@ -9,8 +9,8 @@
 import SwiftUI
 
 struct DoorHeroCard: View {
-    @EnvironmentObject private var store: DormStore
-    @EnvironmentObject private var model: DormAppModel
+    @Environment(DormStore.self) private var store
+    @Environment(DormAppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
 
     private var device: DoorDevice? { model.selectedDevice }
@@ -279,7 +279,10 @@ struct DoorHeroCard: View {
 // MARK: - 锁芯圆环
 
 private struct LockOrb: View {
-    @ObservedObject var model: DormAppModel
+    let model: DormAppModel
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
     private var accent: Color { AppTheme.accent(for: model.doorState) }
     private var symbol: String {
@@ -290,71 +293,74 @@ private struct LockOrb: View {
         }
     }
 
+    private var canAnimate: Bool {
+        !reduceMotion && scenePhase == .active
+    }
+
     var body: some View {
         ZStack {
-            // 柔和光晕
+            // 柔和光晕（纯径向渐变，避免离屏 .blur）
             Circle()
                 .fill(
                     RadialGradient(
-                        colors: [accent.opacity(0.26), accent.opacity(0.05), .clear],
+                        stops: [
+                            .init(color: accent.opacity(0.24), location: 0.0),
+                            .init(color: accent.opacity(0.08), location: 0.55),
+                            .init(color: .clear, location: 1.0)
+                        ],
                         center: .center,
                         startRadius: 6,
                         endRadius: 86
                     )
                 )
                 .frame(width: 172, height: 172)
-                .blur(radius: 10)
 
             // 外圈细描边
             Circle()
                 .strokeBorder(accent.opacity(0.16), lineWidth: 1)
                 .frame(width: 164, height: 164)
 
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
-                let time = context.date.timeIntervalSinceReferenceDate
-                ZStack {
-                    if model.doorState == .locked {
-                        let breath = 1 + 0.012 * sin(time * 1.3)
-                        Circle()
-                            .stroke(accent.opacity(0.10), lineWidth: 1)
-                            .frame(width: 150, height: 150)
-                            .scaleEffect(breath)
-                    } else if model.doorState == .unlocking {
-                        Circle()
-                            .stroke(accent.opacity(0.12), lineWidth: 2.5)
-                            .frame(width: 156, height: 156)
-                        Circle()
-                            .trim(from: 0, to: 0.24)
-                            .stroke(
-                                AngularGradient(
-                                    colors: [.clear, accent.opacity(0.2), accent],
-                                    center: .center
-                                ),
-                                style: StrokeStyle(lineWidth: 3, lineCap: .round)
-                            )
-                            .frame(width: 156, height: 156)
-                            .rotationEffect(.degrees((time.truncatingRemainder(dividingBy: 1.6) / 1.6) * 360))
-                    } else {
-                        let progress = model.relockProgress
-                        Circle()
-                            .stroke(accent.opacity(0.12), lineWidth: 3)
-                            .frame(width: 164, height: 164)
-                        Circle()
-                            .trim(from: 0, to: progress)
-                            .stroke(
-                                accent,
-                                style: StrokeStyle(lineWidth: 3, lineCap: .round)
-                            )
-                            .frame(width: 164, height: 164)
-                            .rotationEffect(.degrees(-90))
-                            .animation(.linear(duration: 0.25), value: progress)
+            // 仅在开锁中/已开锁且前台激活时运行动态环；静止 .locked 态完全停帧（0 FPS）
+            Group {
+                switch model.doorState {
+                case .locked:
+                    Circle()
+                        .stroke(accent.opacity(0.10), lineWidth: 1)
+                        .frame(width: 150, height: 150)
 
-                        let phase = time.truncatingRemainder(dividingBy: 2.6) / 2.6
+                case .unlocking:
+                    if canAnimate {
+                        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                            let time = context.date.timeIntervalSinceReferenceDate
+                            ZStack {
+                                Circle()
+                                    .stroke(accent.opacity(0.12), lineWidth: 2.5)
+                                    .frame(width: 156, height: 156)
+                                Circle()
+                                    .trim(from: 0, to: 0.24)
+                                    .stroke(
+                                        AngularGradient(
+                                            colors: [.clear, accent.opacity(0.2), accent],
+                                            center: .center
+                                        ),
+                                        style: StrokeStyle(lineWidth: 3, lineCap: .round)
+                                    )
+                                    .frame(width: 156, height: 156)
+                                    .rotationEffect(.degrees((time.truncatingRemainder(dividingBy: 1.6) / 1.6) * 360))
+                            }
+                        }
+                    } else {
                         Circle()
-                            .stroke(accent.opacity(0.22 * (1 - phase)), lineWidth: 1.5)
-                            .frame(width: 140 + 26 * phase, height: 140 + 26 * phase)
-                            .opacity(1 - phase)
+                            .stroke(accent.opacity(0.28), lineWidth: 2.5)
+                            .frame(width: 156, height: 156)
                     }
+
+                case .unlocked:
+                    LockUnlockedRing(
+                        countdown: model.countdown,
+                        accent: accent,
+                        animateRipple: canAnimate
+                    )
                 }
             }
             .frame(width: 172, height: 172)
@@ -370,13 +376,10 @@ private struct LockOrb: View {
                         .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp)))
                         .symbolEffect(.bounce, value: model.doorState)
 
-                    Text(model.statusLabel)
-                        .font(.system(size: 15, weight: .medium, design: .rounded))
-                        .foregroundStyle(.primary)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                        .padding(.horizontal, 10)
+                    LockStatusText(
+                        doorState: model.doorState,
+                        countdown: model.countdown
+                    )
                 }
                 .frame(width: 136, height: 136)
                 .background {
@@ -395,10 +398,76 @@ private struct LockOrb: View {
             }
             .buttonStyle(.plain)
             .disabled(model.isBusy && model.doorState == .unlocking)
-            .accessibilityLabel("\(model.selectedDevice?.name ?? "宿舍门锁")，\(model.statusLabel)")
+            .accessibilityLabel("\(model.selectedDevice?.name ?? "宿舍门锁")，\(model.doorState.title)")
             .accessibilityHint("轻点开锁；已开锁时轻点立即上锁")
         }
         .frame(width: 172, height: 172)
+    }
+}
+
+/// 隔离倒计时进度环与波纹：仅在已开锁状态订阅 DoorCountdownState。
+private struct LockUnlockedRing: View {
+    let countdown: DoorCountdownState
+    let accent: Color
+    let animateRipple: Bool
+
+    var body: some View {
+        let progress = countdown.progress
+        ZStack {
+            Circle()
+                .stroke(accent.opacity(0.12), lineWidth: 3)
+                .frame(width: 164, height: 164)
+            Circle()
+                .trim(from: 0, to: progress)
+                .stroke(
+                    accent,
+                    style: StrokeStyle(lineWidth: 3, lineCap: .round)
+                )
+                .frame(width: 164, height: 164)
+                .rotationEffect(.degrees(-90))
+                .animation(.linear(duration: 0.25), value: progress)
+
+            if animateRipple {
+                TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
+                    let time = context.date.timeIntervalSinceReferenceDate
+                    let phase = time.truncatingRemainder(dividingBy: 2.6) / 2.6
+                    Circle()
+                        .stroke(accent.opacity(0.22 * (1 - phase)), lineWidth: 1.5)
+                        .frame(width: 140 + 26 * phase, height: 140 + 26 * phase)
+                        .opacity(1 - phase)
+                }
+            }
+        }
+    }
+}
+
+/// 隔离倒计时文字：仅该叶子视图在倒计时每秒重绘。
+private struct LockStatusText: View {
+    let doorState: DoorVisualState
+    let countdown: DoorCountdownState
+
+    private var label: String {
+        switch doorState {
+        case .locked:
+            return "轻触开锁"
+        case .unlocking:
+            return "开锁中…"
+        case .unlocked:
+            if let remaining = countdown.remaining {
+                return "已开锁 · \(remaining)s"
+            }
+            return "已开锁"
+        }
+    }
+
+    var body: some View {
+        Text(label)
+            .font(.system(size: 15, weight: .medium, design: .rounded))
+            .foregroundStyle(.primary)
+            .monospacedDigit()
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+            .padding(.horizontal, 10)
     }
 }
 
@@ -407,8 +476,8 @@ private struct LockOrb: View {
     return ZStack {
         AmbientBackgroundView(state: .locked)
         DoorHeroCard()
-            .environmentObject(DormAppModel(store: store))
-            .environmentObject(store)
+            .environment(DormAppModel(store: store))
+            .environment(store)
             .padding(20)
     }
 }
