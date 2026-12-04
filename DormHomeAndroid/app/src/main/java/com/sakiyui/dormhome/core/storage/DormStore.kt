@@ -5,6 +5,7 @@ import com.sakiyui.dormhome.core.modules.ModuleRegistry
 import com.sakiyui.dormhome.core.network.DoorAction
 import com.sakiyui.dormhome.core.network.DoorDevice
 import com.sakiyui.dormhome.core.network.ElectricityUsagePoint
+import com.sakiyui.dormhome.core.network.OneCardSnapshot
 import com.sakiyui.dormhome.core.network.SWAERoomDetail
 import com.sakiyui.dormhome.core.network.SWAERoomSummary
 import com.sakiyui.dormhome.core.network.UnlockRecord
@@ -62,7 +63,9 @@ data class PersistedState(
     val selectedRoomName: String? = null,
     val roomDetail: SWAERoomDetail? = null,
     val lastUtilitySyncMillis: Long? = null,
-    val demoModeEnabled: Boolean = false
+    val demoModeEnabled: Boolean = false,
+    val oneCardSnapshot: OneCardSnapshot? = null,
+    val selectedCardId: String? = null
 ) {
     val isDemoMode: Boolean get() = !isLoggedIn && demoModeEnabled
 
@@ -121,14 +124,19 @@ data class PersistedState(
     val hasLiveUtilities: Boolean get() = roomDetail != null
 
     val lastUtilitySyncText: String
-        get() {
-            val ts = lastUtilitySyncMillis ?: return "暂未更新"
-            val zone = ZoneId.systemDefault()
-            val dt = Instant.ofEpochMilli(ts).atZone(zone)
-            val today = LocalDate.now(zone)
-            val fmt = if (dt.toLocalDate() == today) TODAY_TIME_FMT else MONTH_DAY_TIME_FMT
-            return "更新于 ${dt.format(fmt)}"
-        }
+        get() = syncText(lastUtilitySyncMillis)
+
+    val lastOneCardSyncText: String
+        get() = syncText(oneCardSnapshot?.updatedAtMillis)
+
+    private fun syncText(timestamp: Long?): String {
+        val ts = timestamp ?: return "暂未更新"
+        val zone = ZoneId.systemDefault()
+        val dt = Instant.ofEpochMilli(ts).atZone(zone)
+        val today = LocalDate.now(zone)
+        val fmt = if (dt.toLocalDate() == today) TODAY_TIME_FMT else MONTH_DAY_TIME_FMT
+        return "更新于 ${dt.format(fmt)}"
+    }
 
     private fun startOfWeekMillis(): Long {
         val zone = ZoneId.systemDefault()
@@ -271,6 +279,8 @@ class DormStore(context: Context) {
                 isLoggedIn = true,
                 demoModeEnabled = false,
                 devices = nextDevices,
+                oneCardSnapshot = cur.oneCardSnapshot.takeIf { cur.phone == result.phone },
+                selectedCardId = cur.selectedCardId.takeIf { cur.phone == result.phone },
                 history = cur.history.filter { !it.isDemo }
             )
         }
@@ -345,6 +355,10 @@ class DormStore(context: Context) {
         it.copy(lastUtilitySyncMillis = millis)
     }
 
+    fun applyOneCardSnapshot(snapshot: OneCardSnapshot, cardId: String?) = update {
+        it.copy(oneCardSnapshot = snapshot, selectedCardId = cardId)
+    }
+
     fun signOut() {
         ioScope.launch {
             vault.clear()
@@ -365,6 +379,8 @@ class DormStore(context: Context) {
                 selectedRoomName = null,
                 roomDetail = null,
                 lastUtilitySyncMillis = null,
+                oneCardSnapshot = null,
+                selectedCardId = null,
                 history = cur.history.filter { !it.isDemo }
             )
         }

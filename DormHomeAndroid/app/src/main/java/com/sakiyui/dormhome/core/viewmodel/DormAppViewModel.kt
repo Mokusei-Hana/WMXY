@@ -1,12 +1,18 @@
 package com.sakiyui.dormhome.core.viewmodel
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.sakiyui.dormhome.core.modules.DormServiceModule
 import com.sakiyui.dormhome.core.modules.ServiceModuleKind
 import com.sakiyui.dormhome.core.network.DoorAction
 import com.sakiyui.dormhome.core.network.DoorDevice
+import com.sakiyui.dormhome.core.network.OneCardAccount
+import com.sakiyui.dormhome.core.network.OneCardClient
+import com.sakiyui.dormhome.core.network.OneCardError
+import com.sakiyui.dormhome.core.network.OneCardSnapshot
+import com.sakiyui.dormhome.core.network.OneCardTradeItem
 import com.sakiyui.dormhome.core.network.SWAEBuilding
 import com.sakiyui.dormhome.core.network.SWAEClient
 import com.sakiyui.dormhome.core.network.SWAEConfig
@@ -27,14 +33,18 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.time.YearMonth
 import java.util.UUID
 
 enum class AppTab(val title: String) {
@@ -76,7 +86,18 @@ data class AppUiState(
     val lastOperationText: String? = null,
     val isUtilitiesLoading: Boolean = false,
     val utilitiesError: String? = null,
-    val utilityConfig: SWAEConfig? = null
+    val utilityConfig: SWAEConfig? = null,
+    val isLoadingCard: Boolean = false,
+    val isLoadingTrades: Boolean = false,
+    val isLoadingMoreTrades: Boolean = false,
+    val cardError: String? = null,
+    val tradesError: String? = null,
+    val selectedCardId: String? = null,
+    val multiCards: List<OneCardAccount> = emptyList(),
+    val cardOverview: OneCardSnapshot? = null,
+    val selectedMonth: YearMonth = YearMonth.now(),
+    val trades: List<OneCardTradeItem> = emptyList(),
+    val hasMoreTrades: Boolean = false
 )
 
 /**
@@ -110,6 +131,8 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
     companion object {
         private const val H5_CONFIG_TTL_MILLIS = 24 * 60 * 60 * 1000L
         private const val SILENT_UTILITIES_THROTTLE_MILLIS = 15 * 1000L
+        private const val SILENT_ONE_CARD_THROTTLE_MILLIS = 15 * 1000L
+        private const val ONE_CARD_PAGE_SIZE = 20
     }
 
     val store = DormStore(application.applicationContext)
@@ -117,9 +140,15 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
 
     private val client = WMXYClient()
     private val swae = SWAEClient()
+    private val oneCard = OneCardClient()
 
     private val _ui = MutableStateFlow(
-        AppUiState(selectedDeviceId = store.current.activeDevices.firstOrNull()?.deviceId)
+        AppUiState(
+            selectedDeviceId = store.current.activeDevices.firstOrNull()?.deviceId,
+            selectedCardId = store.current.selectedCardId,
+            multiCards = store.current.oneCardSnapshot?.multiCards.orEmpty(),
+            cardOverview = store.current.oneCardSnapshot
+        )
     )
     val ui: StateFlow<AppUiState> = _ui.asStateFlow()
 
@@ -143,6 +172,14 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
 
     private var h5ConfigFetchedAtMillis: Long = 0L
     private var lastSilentUtilitiesTriggerAtMillis: Long = 0L
+    private var cardJob: Job? = null
+    private var tradesJob: Job? = null
+    private var lastOneCardRefreshAt: Long? = null
+    private var pendingOneCardId: String? = null
+
+    init {
+        refreshEnabledOneCard()
+    }
 
     fun selectTab(tab: AppTab) {
         _ui.update { it.copy(selectedTab = tab) }
@@ -588,6 +625,133 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
 
     // MARK: - 登录 / 退出 / 演示（由 viewModelScope 托管）
 
+    fun refreshOneCard(silent: Boolean = false) {
+        if (!store.current.isLoggedIn || _ui.value.isLoadingCard) return
+        val now = SystemClock.elapsedRealtime()
+        if (silent && lastOneCardRefreshAt?.let { now - it < SILENT_ONE_CARD_THROTTLE_MILLIS } == true) return
+        lastOneCardRefreshAt = now
+        val pendingCardId = pendingOneCardId
+        val cardId = pendingCardId ?: _ui.value.selectedCardId
+        val fallbackCustomerCode = store.current.oneCardSnapshot?.info?.customerCode
+        _ui.update { it.copy(isLoadingCard = true, cardError = null) }
+        cardJob = viewModelScope.launch {
+            try {
+                val overview = withOneCardSession { oneCard.fetchOverview(it, cardId, fallbackCustomerCode) }
+                ensureActive()
+                val snapshot = if (overview.multiCards.isEmpty()) {
+                    overview.copy(multiCards = _ui.value.multiCards)
+                } else {
+                    overview
+                }
+                store.applyOneCardSnapshot(snapshot, cardId)
+                if (pendingCardId != null) {
+                    pendingOneCardId = null
+                    tradesJob?.cancel()
+                    _ui.update {
+                        it.copy(selectedCardId = cardId, cardOverview = snapshot, multiCards = snapshot.multiCards,
+                            trades = emptyList(), hasMoreTrades = false, tradesError = null,
+                            isLoadingTrades = false, isLoadingMoreTrades = false)
+                    }
+                    loadTrades(_ui.value.selectedMonth)
+                } else {
+                    _ui.update { it.copy(cardOverview = snapshot, multiCards = snapshot.multiCards) }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (isActive) _ui.update { it.copy(cardError = error.message ?: "一卡通余额加载失败") }
+            } finally {
+                if (isActive) _ui.update { it.copy(isLoadingCard = false) }
+            }
+        }
+        if (pendingCardId == null) loadTrades(_ui.value.selectedMonth)
+    }
+
+    fun switchOneCard(cardId: String) {
+        if (!store.current.isLoggedIn || (pendingOneCardId == cardId && _ui.value.isLoadingCard)) return
+        val selectedId = _ui.value.selectedCardId ?: _ui.value.multiCards.firstOrNull { it.isDefault }?.id
+        if (selectedId == cardId && pendingOneCardId == null) return
+        cardJob?.cancel()
+        pendingOneCardId = cardId.takeUnless { it == selectedId }
+        _ui.update { it.copy(isLoadingCard = false, cardError = null) }
+        if (pendingOneCardId != null) refreshOneCard()
+    }
+
+    fun loadTrades(yearMonth: YearMonth, reset: Boolean = true) {
+        if (!store.current.isLoggedIn) return
+        val state = _ui.value
+        val sameMonth = state.selectedMonth == yearMonth
+        if (!reset && sameMonth && (!state.hasMoreTrades || state.isLoadingTrades || state.isLoadingMoreTrades)) return
+        if (reset && sameMonth && state.isLoadingTrades) return
+
+        val replace = reset || !sameMonth
+        val beginIndex = if (replace) 0 else state.trades.size
+        tradesJob?.cancel()
+        _ui.update {
+            it.copy(
+                selectedMonth = yearMonth, tradesError = null,
+                trades = if (sameMonth) it.trades else emptyList(),
+                hasMoreTrades = sameMonth && it.hasMoreTrades,
+                isLoadingTrades = replace, isLoadingMoreTrades = !replace
+            )
+        }
+        tradesJob = viewModelScope.launch {
+            try {
+                val page = withOneCardSession { token ->
+                    oneCard.fetchTrades(token, yearMonth.atDay(1).toString(), yearMonth.atEndOfMonth().toString(),
+                        beginIndex, ONE_CARD_PAGE_SIZE, state.selectedCardId)
+                }
+                ensureActive()
+                _ui.update {
+                    it.copy(trades = if (replace) page else it.trades + page,
+                        hasMoreTrades = page.size == ONE_CARD_PAGE_SIZE)
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (isActive) _ui.update { it.copy(tradesError = error.message ?: "一卡通流水加载失败") }
+            } finally {
+                if (isActive) _ui.update { it.copy(isLoadingTrades = false, isLoadingMoreTrades = false) }
+            }
+        }
+    }
+
+    fun loadMoreTrades() = loadTrades(_ui.value.selectedMonth, reset = false)
+
+    private suspend fun <T> withOneCardSession(operation: suspend (String) -> T): T {
+        if (store.current.sessionId.isNullOrEmpty()) prepareSession(fetchDevicesOnResume = false)
+        val token = store.current.sessionId?.takeIf { it.isNotEmpty() } ?: throw OneCardError.InvalidSession()
+        return try {
+            operation(token)
+        } catch (error: OneCardError.InvalidSession) {
+            currentCoroutineContext().ensureActive()
+            prepareSession(forceRefresh = true, fetchDevicesOnResume = false, rejectedSessionId = token)
+            currentCoroutineContext().ensureActive()
+            val renewed = store.current.sessionId?.takeIf { it.isNotEmpty() && it != token } ?: throw error
+            operation(renewed)
+        }
+    }
+
+    private fun refreshEnabledOneCard() {
+        if (ServiceModuleKind.CAMPUS_CARD.id in store.current.enabledModuleIDs) refreshOneCard(silent = true)
+    }
+
+    private fun resetOneCardState() {
+        cardJob?.cancel()
+        tradesJob?.cancel()
+        lastOneCardRefreshAt = null
+        pendingOneCardId = null
+        val cached = store.current.oneCardSnapshot
+        _ui.update {
+            it.copy(
+                isLoadingCard = false, isLoadingTrades = false, isLoadingMoreTrades = false,
+                cardError = null, tradesError = null, selectedCardId = store.current.selectedCardId,
+                multiCards = cached?.multiCards.orEmpty(), cardOverview = cached, selectedMonth = YearMonth.now(),
+                trades = emptyList(), hasMoreTrades = false
+            )
+        }
+    }
+
     suspend fun loadSavedPhoneAsync(): String? = store.vault.loadAsync()?.phone
 
     fun clearLoginError() {
@@ -676,6 +840,7 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
 
     private suspend fun applyLogin(result: WMXYLoginResult, password: String?) {
         store.applyLogin(result)
+        resetOneCardState()
         if (!store.current.rememberCredentials) {
             store.vault.clearAsync()
         } else if (!password.isNullOrEmpty()) {
@@ -700,6 +865,7 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
         }
         showToast("登录成功，已同步 ${result.devices.size} 把门锁", ToastStyle.SUCCESS)
         triggerUtilitiesRefresh(silent = true)
+        refreshEnabledOneCard()
     }
 
     fun setDemoMode(enabled: Boolean) {
@@ -725,6 +891,7 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
         stopRelockCountdown()
         _unlockCountdown.value = null
         store.signOut()
+        resetOneCardState()
         _ui.update {
             it.copy(
                 doorState = DoorVisualState.LOCKED,
@@ -804,13 +971,17 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
 
     private suspend fun prepareSession(
         forceRefresh: Boolean = false,
-        fetchDevicesOnResume: Boolean = true
+        fetchDevicesOnResume: Boolean = true,
+        rejectedSessionId: String? = null
     ) {
         if (!store.current.isLoggedIn) return
         sessionMutex.withLock {
-            if (!forceRefresh && isSessionReady && !client.isH5SessionStale()) return
+            if (!store.current.isLoggedIn) return
             val cached = store.current.sessionId
-            if (!cached.isNullOrEmpty()) {
+            if (rejectedSessionId != null && cached != rejectedSessionId) return
+            if (!forceRefresh && isSessionReady && !client.isH5SessionStale()) return
+            if (rejectedSessionId != null) isSessionReady = false
+            if (!cached.isNullOrEmpty() && cached != rejectedSessionId) {
                 try {
                     val result = client.resume(
                         sessionId = cached,
@@ -841,10 +1012,11 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
                         savedToken.phone,
                         savedToken.userId,
                         savedToken.token,
-                        store.current.deviceId
+                        store.current.deviceId,
+                        fetchDevices = fetchDevicesOnResume
                     )
                     isSessionReady = true
-                    store.applyLogin(result)
+                    store.applyLogin(result, preserveDevicesIfEmpty = !fetchDevicesOnResume)
                     triggerUtilitiesRefresh(silent = true)
                     return
                 } catch (e: CancellationException) {
@@ -861,9 +1033,10 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
             ) {
                 throw WMXYError.InvalidSession
             }
-            val result = client.loginPassword(creds.phone, creds.password, store.current.deviceId)
+            val result = client.loginPassword(creds.phone, creds.password, store.current.deviceId,
+                fetchDevices = fetchDevicesOnResume)
             isSessionReady = true
-            store.applyLogin(result)
+            store.applyLogin(result, preserveDevicesIfEmpty = !fetchDevicesOnResume)
             triggerUtilitiesRefresh(silent = true)
         }
     }
@@ -907,10 +1080,13 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
             }
             ServiceModuleKind.HISTORY -> "${persisted.historyThisWeekCount} 条"
             ServiceModuleKind.CLIMATE -> "26°C"
-            ServiceModuleKind.CAMPUS_CARD -> if (persisted.isDemoMode) {
-                String.format("¥%.1f", persisted.cardBalance)
-            } else {
-                "—"
+            ServiceModuleKind.CAMPUS_CARD -> {
+                val snapshot = when {
+                    persisted.isDemoMode -> OneCardSnapshot.demo
+                    persisted.isLoggedIn -> ui.value.cardOverview ?: persisted.oneCardSnapshot
+                    else -> null
+                }
+                snapshot?.let { String.format("¥%.2f", it.info.totalBalance) } ?: "—"
             }
         }
     }
@@ -935,7 +1111,20 @@ class DormAppViewModel(application: Application) : AndroidViewModel(application)
                 "暂无记录"
             }
             ServiceModuleKind.CLIMATE -> "未连接"
-            ServiceModuleKind.CAMPUS_CARD -> "未接入"
+            ServiceModuleKind.CAMPUS_CARD -> when {
+                persisted.isDemoMode -> "演示数据"
+                !persisted.isLoggedIn -> "未登录"
+                else -> {
+                    val snapshot = ui.value.cardOverview ?: persisted.oneCardSnapshot
+                    val unclaimed = snapshot?.unclaimed
+                    when {
+                        snapshot == null -> "轻触刷新"
+                        unclaimed != null && unclaimed.count > 0 && unclaimed.totalAmount > 0 ->
+                            String.format("待领 ¥%.2f", unclaimed.totalAmount)
+                        else -> "${snapshot.info.status.label} · ${persisted.lastOneCardSyncText}"
+                    }
+                }
+            }
         }
     }
 

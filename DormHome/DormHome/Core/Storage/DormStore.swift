@@ -226,6 +226,8 @@ struct PersistedState: Codable {
     var utilityConfig: SWAEConfig?
     var utilityConfigUpdatedAt: Date?
     var demoModeEnabled: Bool?
+    var oneCardSnapshot: OneCardSnapshot?
+    var selectedCardId: String?
 
     static func fresh() -> PersistedState {
         let calendar = Calendar.current
@@ -515,7 +517,15 @@ final class DormStore {
     }
 
     var lastUtilitySyncText: String {
-        guard let date = state.lastUtilitySyncDate else { return "暂未更新" }
+        syncText(state.lastUtilitySyncDate)
+    }
+
+    var oneCardSnapshot: OneCardSnapshot? { state.oneCardSnapshot }
+    var selectedCardId: String? { state.selectedCardId }
+    var lastOneCardSyncText: String { syncText(state.oneCardSnapshot?.updatedAt) }
+
+    private func syncText(_ date: Date?) -> String {
+        guard let date else { return "暂未更新" }
         let formatter = Calendar.current.isDateInToday(date)
             ? DormFormatters.hourMinute
             : DormFormatters.monthDayTime
@@ -607,6 +617,10 @@ final class DormStore {
     // MARK: 登录状态
 
     func applyLogin(_ result: WMXYLoginResult, preserveExistingDevices: Bool = false) {
+        if state.phone != result.phone {
+            state.oneCardSnapshot = nil
+            state.selectedCardId = nil
+        }
         state.sessionId = result.sessionId
         state.sessionTimestamp = result.loginDate
         state.outid = result.outid
@@ -676,6 +690,14 @@ final class DormStore {
         return true
     }
 
+    func applyOneCardSnapshot(_ snapshot: OneCardSnapshot, cardId: String?) {
+        var updated = state
+        updated.oneCardSnapshot = snapshot
+        updated.selectedCardId = cardId
+        state = updated
+        schedulePersistence()
+    }
+
     func signOut() {
         state.isLoggedIn = false
         state.demoModeEnabled = false
@@ -692,6 +714,8 @@ final class DormStore {
         state.lastUtilitySyncDate = nil
         state.utilityConfig = nil
         state.utilityConfigUpdatedAt = nil
+        state.oneCardSnapshot = nil
+        state.selectedCardId = nil
         state.history.removeAll { $0.isDemo }
         CredentialVault.clear()
         CredentialVault.clearToken()

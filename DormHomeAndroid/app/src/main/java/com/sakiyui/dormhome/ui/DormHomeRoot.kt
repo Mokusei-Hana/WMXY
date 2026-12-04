@@ -95,6 +95,8 @@ fun DormHomeRoot(viewModel: DormAppViewModel) {
                         )
                         ServiceModuleKind.CAMPUS_CARD -> CampusCardScreen(
                             persisted = persisted,
+                            ui = ui,
+                            viewModel = viewModel,
                             onBack = { activeSecondary = null }
                         )
                         null -> Unit

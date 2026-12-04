@@ -14,6 +14,7 @@
 | `DormHomeAndroid/` | **Android 客户端**（Kotlin · Jetpack Compose · Material 3 Expressive） | [DormHomeAndroid/README.md](DormHomeAndroid/README.md) |
 | `wanxiao_door.py` | **Python CLI / 库**，支持账密/短信登录、会话复用与远程开门 | 见下文 |
 | `UTILITIES_API.md` | 完美校园智能水电（SWAE）只读接口分析文档 | [UTILITIES_API.md](UTILITIES_API.md) |
+| `ONECARD_API.md` | 完美校园一卡通（`YKT_Interface`）只读接口分析文档 | [ONECARD_API.md](ONECARD_API.md) |
 | `DESIGN_SPEC.md` | 宿享视觉与交互设计规范 | [DESIGN_SPEC.md](DESIGN_SPEC.md) |
 | `tools/` | 抓包流量解密辅助脚本 | — |
 
@@ -23,6 +24,7 @@
 
 - **远程开门**：完整实现 RSA-1024 密钥交换 → 3DES 登录（账密 / 短信 + 新设备风控识别）→ H5 授权重定向 → AES-128-ECB 门锁列表与远程开锁指令下发；支持登录态缓存与自动续登。
 - **实时水电查询（SWAE 只读）**：接入 `SWAEServlet`，支持已绑定宿舍自动同步、校区 → 楼栋 → 楼层 → 房间四级联选、剩余电/水量、今日用量、近 7 日交互式趋势图与低余量提醒。
+- **校园一卡通查询（`YKT_Interface` 只读）**：复用登录态 `sessionId`，支持卡面信息与实时余额、多卡切换、未领补助汇总、钱包资产细分、按月消费流水分页查询与本地月度收支统计，并缓存概览数据。
 - **本地记录与安全存储**：固定 `deviceId` 避免频繁触发新设备风控；iOS 使用 Keychain、Android 使用 `AndroidKeyStore`（AES-256-GCM）加密保存凭证；本地记录每一次开锁与自动回锁。
 - **演示模式**：未登录时默认引导登录，可在设置中手动开启演示模式预览模拟门锁与水电，不触达真实硬件。
 

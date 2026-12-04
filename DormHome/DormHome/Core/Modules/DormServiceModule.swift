@@ -66,13 +66,14 @@ enum ModuleRegistry {
             subtitle: "余额与消费流水",
             symbol: "creditcard.fill",
             tint: AppTheme.campusPurple,
-            badge: "即将接入"
+            badge: nil
         )
     ]
 
     static let defaultEnabledIDs: [String] = [
         DormServiceModule.Kind.utilities.rawValue,
-        DormServiceModule.Kind.history.rawValue
+        DormServiceModule.Kind.history.rawValue,
+        DormServiceModule.Kind.campusCard.rawValue
     ]
 
     static func enabled(ids: [String]) -> [DormServiceModule] {

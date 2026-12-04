@@ -19,7 +19,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import java.net.URLDecoder
+import java.io.ByteArrayOutputStream
 import java.security.PrivateKey
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
@@ -49,6 +49,65 @@ class WMXYClient {
 
         private val JSON_MEDIA = "application/json;charset=UTF-8".toMediaType()
         private val FORM_MEDIA = "application/x-www-form-urlencoded;charset=UTF-8".toMediaType()
+
+        internal fun extractParams(url: HttpUrl?): String? {
+            if (url == null) return null
+            url.encodedQuery?.let { query ->
+                extractQueryParam(query, "params")?.takeIf { it.isNotEmpty() }?.let { return it }
+            }
+
+            val fragment = url.encodedFragment ?: return null
+            val qIdx = fragment.indexOf('?')
+            if (qIdx < 0 || qIdx + 1 >= fragment.length) return null
+            return extractQueryParam(fragment.substring(qIdx + 1), "params")?.takeIf { it.isNotEmpty() }
+        }
+
+        private fun extractQueryParam(rawQuery: String, name: String): String? {
+            for (pair in rawQuery.split('&')) {
+                val eq = pair.indexOf('=')
+                if (eq > 0) {
+                    val key = percentDecodeRfc3986(pair.substring(0, eq))
+                    if (key == name) {
+                        return percentDecodeRfc3986(pair.substring(eq + 1))
+                    }
+                }
+            }
+            return null
+        }
+
+        internal fun percentDecodeRfc3986(input: String): String {
+            if (!input.contains('%')) return input
+            val out = ByteArrayOutputStream(input.length)
+            var i = 0
+            while (i < input.length) {
+                val c = input[i]
+                if (c == '%' && i + 2 < input.length) {
+                    val hi = hexDigit(input[i + 1])
+                    val lo = hexDigit(input[i + 2])
+                    if (hi >= 0 && lo >= 0) {
+                        out.write((hi shl 4) or lo)
+                        i += 3
+                        continue
+                    }
+                }
+                if (c.code < 0x80) {
+                    out.write(c.code)
+                    i++
+                } else {
+                    val cp = input.codePointAt(i)
+                    out.write(String(Character.toChars(cp)).toByteArray(Charsets.UTF_8))
+                    i += Character.charCount(cp)
+                }
+            }
+            return String(out.toByteArray(), Charsets.UTF_8)
+        }
+
+        private fun hexDigit(c: Char): Int = when (c) {
+            in '0'..'9' -> c - '0'
+            in 'a'..'f' -> c - 'a' + 10
+            in 'A'..'F' -> c - 'A' + 10
+            else -> -1
+        }
     }
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -90,7 +149,12 @@ class WMXYClient {
 
     // MARK: - 登录
 
-    suspend fun loginPassword(phone: String, password: String, deviceId: String): WMXYLoginResult =
+    suspend fun loginPassword(
+        phone: String,
+        password: String,
+        deviceId: String,
+        fetchDevices: Boolean = true
+    ): WMXYLoginResult =
         withContext(Dispatchers.IO) {
             exchangeSecret()
             val key = appKey ?: throw WMXYError.InvalidSession
@@ -121,7 +185,7 @@ class WMXYClient {
             val response = postSigned("loginnew.action", args)
             validateLogin(response)
             val (token, userId) = extractAuthToken(response)
-            completeLogin(phone, token, userId)
+            completeLogin(phone, token, userId, fetchDevices = fetchDevices)
         }
 
     suspend fun sendSMSCode(phone: String, deviceId: String) = withContext(Dispatchers.IO) {
@@ -170,7 +234,8 @@ class WMXYClient {
         phone: String,
         userId: String,
         token: String,
-        deviceId: String
+        deviceId: String,
+        fetchDevices: Boolean = true
     ): WMXYLoginResult = withContext(Dispatchers.IO) {
         exchangeSecret()
         val args = buildJsonObject {
@@ -192,7 +257,7 @@ class WMXYClient {
         val response = postSigned("loginnew.action", args)
         validateLogin(response)
         val (refreshedToken, refreshedUserId) = extractAuthToken(response)
-        completeLogin(phone, refreshedToken ?: token, refreshedUserId ?: userId)
+        completeLogin(phone, refreshedToken ?: token, refreshedUserId ?: userId, fetchDevices = fetchDevices)
     }
 
     suspend fun resume(
@@ -389,8 +454,16 @@ class WMXYClient {
             ?: throw WMXYError.InvalidResponse("loginCheck 返回结构异常")
 
         val inner = parseJsonObject(decrypted.toByteArray(Charsets.UTF_8))
-        val bodyText = inner.stringValue("body")
-            ?: throw WMXYError.InvalidResponse("loginCheck 密文结构异常")
+        val bodyText = inner.stringValue("body")?.takeIf { it.isNotEmpty() }
+            ?: run {
+                val serverMsg = inner.stringValue("message_")
+                    ?: inner.stringValue("msg")
+                    ?: inner.stringValue("message")
+                if (!serverMsg.isNullOrBlank()) {
+                    throw WMXYError.Server(serverMsg)
+                }
+                throw WMXYError.InvalidResponse("loginCheck 密文结构异常")
+            }
         val outer = parseJsonObject(bodyText.toByteArray(Charsets.UTF_8))
         val payload = outer.objectValue("data") ?: JsonObject(emptyMap())
         val resolved = payload.stringValue("outid")
@@ -399,27 +472,6 @@ class WMXYClient {
         outid = resolved
         lastH5ActivityAtMillis = System.currentTimeMillis()
         return resolved to payload.stringValue("name")
-    }
-
-    private fun extractParams(url: HttpUrl?): String? {
-        if (url == null) return null
-        url.queryParameter("params")?.takeIf { it.isNotEmpty() }?.let { return it }
-
-        val fragment = url.fragment ?: return null
-        val qIdx = fragment.indexOf('?')
-        if (qIdx < 0 || qIdx + 1 >= fragment.length) return null
-        val queryStr = fragment.substring(qIdx + 1)
-        for (pair in queryStr.split("&")) {
-            val eq = pair.indexOf('=')
-            if (eq > 0) {
-                val key = pair.substring(0, eq)
-                if (key == "params") {
-                    val rawVal = pair.substring(eq + 1)
-                    return runCatching { URLDecoder.decode(rawVal, "UTF-8") }.getOrDefault(rawVal)
-                }
-            }
-        }
-        return null
     }
 
     // MARK: - ⑤⑥⑦ H5 业务

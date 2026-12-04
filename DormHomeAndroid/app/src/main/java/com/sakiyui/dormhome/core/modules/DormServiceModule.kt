@@ -62,13 +62,14 @@ object ModuleRegistry {
             icon = DormIcons.CreditCard,
             accentDark = Color(0xFFC084FC),
             accentLight = Color(0xFF9333EA),
-            badge = "即将接入"
+            badge = null
         )
     )
 
     val defaultEnabledIds: List<String> = listOf(
         ServiceModuleKind.UTILITIES.id,
-        ServiceModuleKind.HISTORY.id
+        ServiceModuleKind.HISTORY.id,
+        ServiceModuleKind.CAMPUS_CARD.id
     )
 
     fun enabled(ids: List<String>): List<DormServiceModule> = all.filter { it.id in ids }

@@ -111,6 +111,7 @@ final class DormAppModel {
 
     private let client = WMXYClient()
     private let swae = SWAEClient()
+    private let oneCard = OneCardClient()
 
     var selectedTab: AppTab = .home
     var doorState: DoorVisualState = .locked
@@ -127,24 +128,46 @@ final class DormAppModel {
     var utilitiesError: String?
     var utilityConfig: SWAEConfig?
 
+    var isLoadingCard = false
+    var isLoadingTrades = false
+    var isLoadingMoreTrades = false
+    var cardError: String?
+    var tradesError: String?
+    var selectedCardId: String?
+    var multiCards: [OneCardAccount] = []
+    var cardOverview: OneCardSnapshot?
+    var selectedMonth: OneCardYearMonth = .current
+    var trades: [OneCardTradeItem] = []
+    var hasMoreTrades = false
+
     @ObservationIgnored private var isSessionReady = false
     @ObservationIgnored private var sessionPrepareTask: Task<Void, Error>?
+    @ObservationIgnored private var sessionGeneration = 0
     @ObservationIgnored nonisolated(unsafe) private var relockTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var operationStartedAt: Date?
     @ObservationIgnored private var lastUtilitiesRefreshAt: Date?
     @ObservationIgnored private var utilitiesRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var cardTask: Task<Void, Never>?
+    @ObservationIgnored private var tradesTask: Task<Void, Never>?
+    @ObservationIgnored private var lastOneCardRefreshAt: ContinuousClock.Instant?
+    @ObservationIgnored private var pendingOneCardId: String?
 
     private static let utilityConfigTTL: TimeInterval = 24 * 60 * 60
+    private static let oneCardPageSize = 20
 
     init(store: DormStore) {
         self.store = store
         self.selectedDeviceID = store.devices.first?.deviceId
         self.utilityConfig = store.utilityConfig
+        self.cardOverview = store.oneCardSnapshot
+        self.multiCards = store.oneCardSnapshot?.multiCards ?? []
+        self.selectedCardId = store.selectedCardId
         self.countdown.total = max(1, store.autoRelockSeconds)
         if store.isLoggedIn, let outid = store.outid, !outid.isEmpty {
             scheduleUtilitiesRefresh(minInterval: 0)
         }
+        refreshEnabledOneCard()
     }
 
     deinit {
@@ -543,6 +566,155 @@ final class DormAppModel {
 
     // MARK: 登录
 
+    func refreshOneCard(silent: Bool = false) async {
+        guard store.isLoggedIn, !isLoadingCard else { return }
+        let now = ContinuousClock().now
+        if silent, let lastOneCardRefreshAt, now - lastOneCardRefreshAt < .seconds(15) { return }
+        lastOneCardRefreshAt = now
+
+        let pendingCardId = pendingOneCardId
+        let cardId = pendingCardId ?? selectedCardId
+        let fallbackCustomerCode = store.oneCardSnapshot?.info.customerCode
+        isLoadingCard = true
+        cardError = nil
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if !Task.isCancelled { self.isLoadingCard = false }
+            }
+            do {
+                var snapshot = try await self.withOneCardSession { token in
+                    try await self.oneCard.fetchOverview(token: token, cardId: cardId, fallbackCustomerCode: fallbackCustomerCode)
+                }
+                try Task.checkCancellation()
+                if snapshot.multiCards.isEmpty { snapshot.multiCards = self.multiCards }
+                self.store.applyOneCardSnapshot(snapshot, cardId: cardId)
+                self.selectedCardId = cardId
+                self.cardOverview = snapshot
+                self.multiCards = snapshot.multiCards
+                if pendingCardId != nil {
+                    self.pendingOneCardId = nil
+                    self.tradesTask?.cancel()
+                    self.trades = []
+                    self.hasMoreTrades = false
+                    self.tradesError = nil
+                    self.isLoadingTrades = false
+                    self.isLoadingMoreTrades = false
+                    await self.loadOneCardTrades(month: self.selectedMonth)
+                }
+            } catch {
+                if !Task.isCancelled { self.cardError = error.localizedDescription }
+            }
+        }
+        cardTask = task
+        if pendingCardId == nil { await loadOneCardTrades(month: selectedMonth) }
+        await task.value
+    }
+
+    func switchOneCard(cardId: String) async {
+        guard store.isLoggedIn, !(pendingOneCardId == cardId && isLoadingCard) else { return }
+        let selectedId = selectedCardId ?? multiCards.first(where: { $0.isDefault })?.id
+        guard cardId != selectedId || pendingOneCardId != nil else { return }
+        cardTask?.cancel()
+        pendingOneCardId = cardId == selectedId ? nil : cardId
+        cardError = nil
+        isLoadingCard = false
+        if pendingOneCardId != nil { await refreshOneCard() }
+    }
+
+    func loadOneCardTrades(month: OneCardYearMonth, reset: Bool = true) async {
+        guard store.isLoggedIn else { return }
+        let sameMonth = selectedMonth == month
+        if !reset, sameMonth, !hasMoreTrades || isLoadingTrades || isLoadingMoreTrades { return }
+        if reset, sameMonth, isLoadingTrades { return }
+
+        let replace = reset || !sameMonth
+        let beginIndex = replace ? 0 : trades.count
+        let cardId = selectedCardId
+        tradesTask?.cancel()
+        if !sameMonth {
+            trades = []
+            hasMoreTrades = false
+        }
+        selectedMonth = month
+        tradesError = nil
+        isLoadingTrades = replace
+        isLoadingMoreTrades = !replace
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if !Task.isCancelled {
+                    self.isLoadingTrades = false
+                    self.isLoadingMoreTrades = false
+                }
+            }
+            do {
+                let page = try await self.withOneCardSession { token in
+                    try await self.oneCard.fetchTrades(
+                        token: token, beginDate: month.beginDateString, endDate: month.endDateString,
+                        beginIndex: beginIndex, count: Self.oneCardPageSize, cardId: cardId
+                    )
+                }
+                try Task.checkCancellation()
+                self.trades = replace ? page : self.trades + page
+                self.hasMoreTrades = page.count == Self.oneCardPageSize
+            } catch {
+                if !Task.isCancelled { self.tradesError = error.localizedDescription }
+            }
+        }
+        tradesTask = task
+        await task.value
+    }
+
+    func loadMoreOneCardTrades() async {
+        await loadOneCardTrades(month: selectedMonth, reset: false)
+    }
+
+    private func withOneCardSession<T: Sendable>(_ operation: @MainActor (String) async throws -> T) async throws -> T {
+        if store.sessionId?.isEmpty != false { try await prepareSession(includeDevices: false) }
+        guard let token = store.sessionId, !token.isEmpty else {
+            throw OneCardError.invalidSession("登录会话已过期，请重新登录")
+        }
+        do {
+            return try await operation(token)
+        } catch let error as OneCardError {
+            guard case .invalidSession = error else { throw error }
+            try Task.checkCancellation()
+            try await prepareSession(forceRefresh: true, includeDevices: false, rejectedSessionId: token)
+            try Task.checkCancellation()
+            guard let renewed = store.sessionId, !renewed.isEmpty, renewed != token else { throw error }
+            return try await operation(renewed)
+        }
+    }
+
+    private func refreshEnabledOneCard() {
+        guard store.isLoggedIn, store.isModuleEnabled(DormServiceModule.Kind.campusCard.rawValue) else { return }
+        Task { @MainActor [weak self] in
+            await self?.refreshOneCard(silent: true)
+        }
+    }
+
+    private func resetOneCardState() {
+        cardTask?.cancel()
+        tradesTask?.cancel()
+        cardTask = nil
+        tradesTask = nil
+        lastOneCardRefreshAt = nil
+        pendingOneCardId = nil
+        isLoadingCard = false
+        isLoadingTrades = false
+        isLoadingMoreTrades = false
+        cardError = nil
+        tradesError = nil
+        selectedCardId = store.selectedCardId
+        multiCards = store.oneCardSnapshot?.multiCards ?? []
+        cardOverview = store.oneCardSnapshot
+        selectedMonth = .current
+        trades = []
+        hasMoreTrades = false
+    }
+
     func loginWithPassword(phone: String, password: String) async throws {
         let result = try await client.loginPassword(phone: phone, password: password, deviceId: store.deviceId)
         applyLogin(result, password: password)
@@ -567,6 +739,9 @@ final class DormAppModel {
     }
 
     private func applyLogin(_ result: WMXYLoginResult, password: String?) {
+        sessionGeneration += 1
+        sessionPrepareTask?.cancel()
+        sessionPrepareTask = nil
         if !store.rememberCredentials {
             CredentialVault.clear()
         } else if let password, !password.isEmpty {
@@ -575,6 +750,7 @@ final class DormAppModel {
             CredentialVault.clear()
         }
         store.applyLogin(result)
+        resetOneCardState()
         isSessionReady = true
         stopRelockCountdown()
         countdown.remaining = nil
@@ -586,6 +762,7 @@ final class DormAppModel {
         Haptics.notify(.success)
         showToast("登录成功，已同步 \(result.devices.count) 把门锁", style: .success)
         scheduleUtilitiesRefresh(minInterval: 0)
+        refreshEnabledOneCard()
     }
 
     func setDemoMode(_ enabled: Bool) {
@@ -602,6 +779,9 @@ final class DormAppModel {
     }
 
     func signOut() {
+        sessionGeneration += 1
+        sessionPrepareTask?.cancel()
+        sessionPrepareTask = nil
         Task {
             await client.reset()
             await swae.clearCache()
@@ -615,6 +795,7 @@ final class DormAppModel {
         doorState = .locked
         selectedDeviceID = nil
         store.signOut()
+        resetOneCardState()
         utilityConfig = nil
         utilitiesError = nil
         lastOperationText = nil
@@ -666,9 +847,11 @@ final class DormAppModel {
 
     private func prepareSession(
         forceRefresh: Bool = false,
-        includeDevices: Bool = true
+        includeDevices: Bool = true,
+        rejectedSessionId: String? = nil
     ) async throws {
         guard store.isLoggedIn else { return }
+        let generation = sessionGeneration
         if !forceRefresh, isSessionReady, !(await client.isH5SessionStale()) {
             return
         }
@@ -678,20 +861,33 @@ final class DormAppModel {
                 return
             }
         }
+        try Task.checkCancellation()
+        guard store.isLoggedIn, sessionGeneration == generation else { return }
+        if let rejectedSessionId {
+            guard store.sessionId == rejectedSessionId else { return }
+            isSessionReady = false
+        }
 
         let task = Task<Void, Error> { @MainActor [weak self] in
             guard let self else { return }
-            if let cached = self.store.sessionId, !cached.isEmpty {
+            defer {
+                if self.sessionGeneration == generation { self.sessionPrepareTask = nil }
+            }
+            try Task.checkCancellation()
+            if let cached = self.store.sessionId, !cached.isEmpty, cached != rejectedSessionId {
                 do {
                     let result = try await self.client.resume(
                         sessionId: cached,
                         phone: self.store.phone ?? "",
                         includeDevices: includeDevices
                     )
+                    try Task.checkCancellation()
                     self.isSessionReady = true
                     self.store.applyLogin(result, preserveExistingDevices: !includeDevices)
                     self.scheduleUtilitiesRefresh()
                     return
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch let error as WMXYError {
                     if case .network = error {
                         throw error
@@ -702,6 +898,7 @@ final class DormAppModel {
                 }
             }
 
+            try Task.checkCancellation()
             if let savedToken = CredentialVault.loadToken(),
                !savedToken.token.isEmpty,
                !savedToken.userId.isEmpty,
@@ -714,10 +911,13 @@ final class DormAppModel {
                         deviceId: self.store.deviceId,
                         includeDevices: includeDevices
                     )
+                    try Task.checkCancellation()
                     self.isSessionReady = true
                     self.store.applyLogin(result, preserveExistingDevices: !includeDevices)
                     self.scheduleUtilitiesRefresh()
                     return
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch let error as WMXYError {
                     if case .network = error {
                         throw error
@@ -728,6 +928,7 @@ final class DormAppModel {
                 }
             }
 
+            try Task.checkCancellation()
             guard self.store.rememberCredentials,
                   let credentials = CredentialVault.load(),
                   !credentials.password.isEmpty,
@@ -740,13 +941,13 @@ final class DormAppModel {
                 deviceId: self.store.deviceId,
                 includeDevices: includeDevices
             )
+            try Task.checkCancellation()
             self.isSessionReady = true
             self.store.applyLogin(result, preserveExistingDevices: !includeDevices)
             self.scheduleUtilitiesRefresh()
         }
 
         sessionPrepareTask = task
-        defer { sessionPrepareTask = nil }
         try await task.value
     }
 
@@ -803,7 +1004,13 @@ final class DormAppModel {
         case .climate:
             return "未连接"
         case .campusCard:
-            return "未接入"
+            if store.isDemoMode { return "演示数据" }
+            guard store.isLoggedIn else { return "未登录" }
+            guard let snapshot = cardOverview ?? store.oneCardSnapshot else { return "轻触刷新" }
+            if snapshot.unclaimed.count > 0, snapshot.unclaimed.totalAmount > 0 {
+                return String(format: "待领 ¥%.2f", snapshot.unclaimed.totalAmount)
+            }
+            return "\(snapshot.info.status.label) · \(store.lastOneCardSyncText)"
         }
     }
 
@@ -823,7 +1030,9 @@ final class DormAppModel {
         case .climate:
             return "26°C"
         case .campusCard:
-            return store.isDemoMode ? String(format: "¥%.1f", store.cardBalance) : "—"
+            if store.isDemoMode { return String(format: "¥%.2f", OneCardSnapshot.demo.info.totalBalance) }
+            guard store.isLoggedIn, let snapshot = cardOverview ?? store.oneCardSnapshot else { return "—" }
+            return String(format: "¥%.2f", snapshot.info.totalBalance)
         }
     }
 
